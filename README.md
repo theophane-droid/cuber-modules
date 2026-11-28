@@ -1,11 +1,24 @@
-# cuber-modules — cuber module plugin
+# Cuber-modules
 
 A plugin = **a self-sufficient repository** that contains everything cuber
-can load, in the spirit of a Splunk app: a single installable folder that
+can load, a single installable folder that
 brings its modules AND its shared libraries, and will later be able to
 bring other resource types.
 
-## Layout (the template)
+## Installation
+
+From the cuber console (the server recognizes them immediately):
+
+    cube> install /home/theo/project/cuber-modules        # local path
+    cube> install https://github.com/theophane-droid/cuber-modules.git        # git repo
+
+`install` clones (git) or registers (local path), reloads the pack index
+and the modules become callable (`runbc pack.module ...`), TAB
+completion included. Library resolution walks the repo: `lib/` (this
+layout) as well as `libs/` (the older cuber-demo layout) are accepted.
+
+
+## Layout 
 
     cuber-modules/
       lib/                  shared libraries (#import, inlined at compile time)
@@ -34,6 +47,8 @@ Tree rules:
 - identity (pack/name/platform/args) = each module's `# META` block;
   one `___JSON___{...}` line per result.
 
+---
+
 ## Future folders (extensible template)
 
 Following the same model (one root folder = one resource type):
@@ -43,18 +58,6 @@ Following the same model (one root folder = one resource type):
 - `docs/` — per-engagement notes
 The loader only scans `modules/` today; the other folders travel with
 the plugin without breaking anything.
-
-## Installation
-
-From the cuber console (the server recognizes them immediately):
-
-    cube> install /home/theo/project/cuber-modules        # local path
-    cube> install https://github.com/theophane-droid/cuber-modules.git        # git repo
-
-`install` clones (git) or registers (local path), reloads the pack index
-and the modules become callable (`runbc pack.module ...`), TAB
-completion included. Library resolution walks the repo: `lib/` (this
-layout) as well as `libs/` (the older cuber-demo layout) are accepted.
 
 ## Tests
 
