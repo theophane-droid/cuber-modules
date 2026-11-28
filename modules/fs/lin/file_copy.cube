@@ -1,0 +1,43 @@
+# file_copy.cube - copy a binary/sensitive file (cuber binary, bytecode)
+# from a place readable by the agent to another, without fork (fs.read/
+# fs.write + chmod FFI). The whole dance lives in the shared file lib
+# (libs/lin/file.cube). Used to move operator uploads to the paths
+# expected by the root script, e.g.:
+#
+#   cube> upload ./cuber /home/webops/.sysd/cuber        (operator console)
+#   cube> runbc fs.file_copy /home/webops/.sysd/cuber /tmp/.croot 0755
+#   cube> runbc fs.file_copy /home/webops/.sysd/aroot.bc /tmp/.aroot 0644
+#
+# Usage: file_copy <src> <dst> [mode_octal=0755]
+#
+# META name: file_copy
+# META desc: copy a file without fork, then chmod the destination (0755 default)
+# META platform: linux
+# META pack: fs
+# META arg: src "source file path (readable by the agent)" required
+# META arg: dst "destination file path" required
+# META arg: mode_octal "octal permission bits applied to the destination" default=0755
+
+#import file
+
+def main():
+    config.set("POLY", "FS", 1)
+    config.set("POLY", "FFI", 1)
+    cp_n = args.count()
+    if cp_n < 2:
+        print("usage: file_copy <src> <dst> [mode_octal=0755]")
+        return 1
+    cp_src = args.get(0)
+    cp_dst = args.get(1)
+    cp_mode = "0755"
+    if cp_n >= 3:
+        cp_mode = args.get(2)
+    cp_w = file.copy(cp_src, cp_dst, cp_mode)
+    if cp_w < 0:
+        print("[file_copy] failed (bad mode, unreadable source or short write): " + cp_src)
+        return 1
+    print("[file_copy] " + cp_src + " -> " + cp_dst + " (" + str(cp_w) + " bytes, chmod " + cp_mode + ")")
+    print("___JSON___{\"type\":\"copy\",\"src\":\"" + cp_src + "\",\"dst\":\"" + cp_dst + "\",\"bytes\":" + str(cp_w) + ",\"mode\":\"" + cp_mode + "\"}")
+    return 0
+
+main()

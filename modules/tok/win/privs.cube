@@ -1,0 +1,155 @@
+# privs.cube - whoami /priv, zero fork: enumerate the privileges of the
+# current context. Reads the THREAD token first (the impersonation token set
+# by tok.make_token / tok.steal_token lives there), falling back to the
+# process token, and resolves each LUID to its privilege name.
+#
+# Red-team reading of the output:
+#   SeImpersonate + SeAssignPrimaryToken -> potato-family privesc is live
+#   SeDebug (stolen)                     -> token theft possible anywhere
+#   SeLoadDriver / SeRestore ...          -> kernel/backup escape paths
+#
+# Usage:
+#   cube> runbc tok.privs                   # report + JSON
+#   cube> runbc tok.privs after=tok.steal_token 608   # (docs, not parsed here)
+#
+# Output: the user (GetUserNameExW), one [privs] line per privilege with
+# its state, and a ___JSON___ summary whose "enabled" field is the
+# semicolon-joined list of ENABLED privileges (operator gate for a chain).
+#
+# META name: privs
+# META desc: report user + privileges of the thread/process token (whoami /priv)
+# META platform: windows
+# META pack: tok
+
+#import types
+
+lib("secur32.dll")
+extern("int GetUserNameExW(int fmt, void* nameBuf, unsigned long* bufLen)")
+lib("advapi32.dll")
+extern("int OpenThreadToken(void* thread, unsigned long access, int openAsSelf, void** token)")
+extern("int OpenProcessToken(void* process, unsigned long access, void** token)")
+extern("int GetTokenInformation(void* token, unsigned long cls, void* buf, unsigned long len, unsigned long* retLen)")
+extern("unsigned long LookupPrivilegeNameW(char* sys, void* luid, void* name, unsigned long* cch)")
+lib("kernel32.dll")
+extern("void* OpenProcess(unsigned long access, int inherit, unsigned long pid)")
+extern("unsigned long GetCurrentProcessId()")
+extern("int CloseHandle(void* h)")
+
+# TOKEN_QUERY = 8, TokenPrivileges = 3, NameSamCompatible = 2
+TOKEN_QUERY = 8
+TOKEN_PRIVS = 3
+NAME_SAM = 2
+
+pv_hpriv = 0       # TOKEN_PRIVILEGES buffer (count + LUID_AND_ATTRIBUTES[])
+pv_hname = 0       # wide scratch (privilege/user names)
+pv_hscr = 0        # scratch: retlen@4, luid@8, cch@16
+pv_htok = 0        # token handle slot
+pv_enabled = 0
+pv_json = ""
+
+
+def _pv_wstr(h, off, maxlen):
+    return enc.utf16lez_to_str(mem.read(h, off, maxlen))
+
+
+def _pv_dump_token(hslot, label):
+    htok = mem.get_le(hslot, 0, 8)
+    if htok == 0:
+        print("[privs] " + label + ": no token")
+        return 0
+    # user (NameSamCompatible, wide, 512-char buffer)
+    mem.set_le(pv_hscr, 16, 4, 512)
+    un = GetUserNameExW(NAME_SAM, mem.ptr(pv_hname), mem.ptr(pv_hscr) + 16)
+    print("[privs] --- " + label + " ---")
+    if istype(un, types.INT):
+        if un != 0:
+            print("[privs] user: " + _pv_wstr(pv_hname, 0, 1024))
+    # TokenPrivileges: size query then the real read (caller buffer = clean)
+    mem.set_le(pv_hscr, 4, 4, 0)
+    GetTokenInformation(htok, TOKEN_PRIVS, 0, 0, mem.ptr(pv_hscr) + 4)
+    need = mem.get_le(pv_hscr, 4, 4)
+    if need <= 0:
+        print("[privs] privileges: none (need=" + str(need) + ")")
+        return 0
+    if need > 65536:
+        print("[privs] privileges: buffer cap hit (need=" + str(need) + ")")
+        return 0
+    ok = GetTokenInformation(htok, TOKEN_PRIVS, mem.ptr(pv_hpriv), need, mem.ptr(pv_hscr) + 4)
+    if istype(ok, types.INT):
+        if ok == 0:
+            print("[privs] GetTokenInformation failed GetLastError=" + str(ffi.last_err()))
+            return 0
+    else:
+        print("[privs] fault guard GetTokenInformation")
+        return 0
+    n = mem.get_le(pv_hpriv, 0, 4)
+    i = 0
+    en = 0
+    while i < n:
+        lo = mem.get_le(pv_hpriv, 4 + i * 12, 4)
+        hi = mem.get_le(pv_hpriv, 4 + i * 12 + 4, 4)
+        attr = mem.get_le(pv_hpriv, 4 + i * 12 + 8, 4)
+        mem.set_le(pv_hscr, 8, 4, lo)
+        mem.set_le(pv_hscr, 12, 4, hi)
+        mem.set_le(pv_hscr, 16, 4, 260)
+        LookupPrivilegeNameW(0, mem.ptr(pv_hscr) + 8, mem.ptr(pv_hname), mem.ptr(pv_hscr) + 16)
+        nm = _pv_wstr(pv_hname, 0, 520)
+        # SE_PRIVILEGE_ENABLED = 2, BY_DEFAULT = 1 (no bit ops in cube V1)
+        b1 = attr / 2 - 2 * ((attr / 2) / 2)
+        b0 = attr - 2 * (attr / 2)
+        st = "disabled"
+        if b1 == 1:
+            st = "ENABLED"
+        if b0 == 1:
+            st = st + " by-default"
+        print("[privs]   " + nm + "  [" + st + "]")
+        if b1 == 1:
+            en = en + 1
+            pv_json = pv_json + nm + ";"
+        i = i + 1
+    if n == 0:
+        print("[privs]   (no privileges held)")
+    else:
+        print("[privs] count: " + str(n) + " enabled: " + str(en))
+    pv_enabled = pv_enabled + en
+    return n
+
+
+def main():
+    config.set("POLY", "FFI", 1)
+    pv_hpriv = mem.new(65536 + 256)
+    pv_hname = mem.new(2048)
+    pv_hscr = mem.new(32)
+    pv_htok = mem.new(8)
+
+    # thread token first (impersonation context of tok.* modules)
+    mem.set_le(pv_htok, 0, 8, 0)
+    tt = OpenThreadToken(0 - 2, TOKEN_QUERY, 0, mem.ptr(pv_htok))
+    have = 0
+    if istype(tt, types.INT):
+        if tt != 0:
+            have = 1
+    if have == 1:
+        _pv_dump_token(pv_htok, "thread token (impersonation)")
+        CloseHandle(mem.get_le(pv_htok, 0, 8))
+    else:
+        print("[privs] no thread token -> process context only")
+
+    # process token
+    mem.set_le(pv_htok, 0, 8, 0)
+    hp = OpenProcess(0x0400, 0, GetCurrentProcessId())
+    ot = 0
+    if istype(hp, types.INT):
+        if hp != 0:
+            ot = OpenProcessToken(hp, TOKEN_QUERY, mem.ptr(pv_htok))
+    if istype(ot, types.INT):
+        if ot != 0:
+            _pv_dump_token(pv_htok, "process token")
+            CloseHandle(mem.get_le(pv_htok, 0, 8))
+    else:
+        print("[privs] OpenProcessToken failed")
+
+    print("___JSON___{\"type\":\"privs\",\"enabled\":\"" + pv_json + "\"}")
+    return 0
+
+main()

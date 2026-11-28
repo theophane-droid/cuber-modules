@@ -1,0 +1,81 @@
+#import types
+
+# reg - registry reads (namespace: reg, windows).
+#
+# Generalizes the RegGetValueA dance every reader used to carry by hand.
+#
+#   reg.read_str(hive, subkey, value) -> the REG_SZ value, "" when absent
+#       or unreadable. hive: use reg.HKLM / reg.HKCU / reg.HKU.
+#   reg.key_exists(hive, subkey) -> 1 when the key exists (a key with no
+#       default value still exists: RegGetValueA fails with 2 only when
+#       the KEY is missing)
+#   reg.write_str(hive, subkey, name, value) -> 0 ok; creates the key if
+#       needed (RegSetKeyValueA, REG_SZ). The persistence/rollback pair
+#       with del_value.
+#   reg.del_value(hive, subkey, name) -> 0 ok (RegDeleteKeyValueA);
+#       opsec rollback of write_str
+#   reg.HKLM reg.HKCU reg.HKU  predefined hive handles
+
+HKLM = 2147483650      # 0x80000002 HKEY_LOCAL_MACHINE
+HKCU = 2147483649      # 0x80000001 HKEY_CURRENT_USER
+HKU = 2147483651       # 0x80000003 HKEY_USERS
+
+lib("advapi32.dll")
+extern("int RegGetValueA(void* hive, const char* subkey, const char* value, unsigned int flags, void* type, void* data, void* size)")
+extern("int RegSetKeyValueA(void* hive, const char* subkey, const char* name, int type, void* data, int size)")
+extern("int RegDeleteKeyValueA(void* hive, const char* subkey, const char* name)")
+
+RRF_RT_REG_SZ = 2
+REG_SZ = 1
+
+def read_str(hive, subkey, value):
+    # read a REG_SZ; "" when absent or on any failure
+    rg_buf = mem.new(1064)
+    mem.set_le(rg_buf, 0, 4, 1024)
+    rg_r = RegGetValueA(hive, subkey, value, RRF_RT_REG_SZ,
+                        mem.ptr(rg_buf) + 0, mem.ptr(rg_buf) + 512,
+                        mem.ptr(rg_buf) + 4)
+    if istype(rg_r, types.INT):
+        if rg_r != 0:
+            return ""
+        rg_cb = mem.get_le(rg_buf, 4, 4)
+        if rg_cb == 0:
+            return ""
+        return enc.cstrz_to_str(mem.read(rg_buf, 512, rg_cb - 1))
+    return ""
+
+
+def key_exists(hive, subkey):
+    # 1 when the key exists; a key with no default value still exists
+    # (RegGetValueA fails with 2 = ERROR_FILE_NOT_FOUND only when the
+    # KEY is missing - value-missing is 2 as well, hence the read above)
+    ke_buf = mem.new(1064)
+    mem.set_le(ke_buf, 0, 4, 1024)
+    ke_r = RegGetValueA(hive, subkey, "", RRF_RT_REG_SZ,
+                        mem.ptr(ke_buf) + 0, mem.ptr(ke_buf) + 512,
+                        mem.ptr(ke_buf) + 4)
+    if istype(ke_r, types.INT):
+        if ke_r == 2:
+            return 0
+        return 1
+    return 0
+
+
+def write_str(hive, subkey, name, value):
+    # write a REG_SZ (creates the key when needed); 0 ok, else rc
+    wr_b = enc.utf8_bytes(value)
+    wr_buf = mem.new(bytes.len(wr_b) + 1)
+    mem.write(wr_buf, 0, wr_b)
+    mem.set_le(wr_buf, bytes.len(wr_b), 1, 0)
+    wr_r = RegSetKeyValueA(hive, subkey, name, REG_SZ, mem.ptr(wr_buf), bytes.len(wr_b) + 1)
+    if istype(wr_r, types.INT):
+        return wr_r
+    return 1
+
+
+def del_value(hive, subkey, name):
+    # delete a named value (opsec rollback of write_str); 0 ok, else rc
+    dv_r = RegDeleteKeyValueA(hive, subkey, name)
+    if istype(dv_r, types.INT):
+        return dv_r
+    return 1

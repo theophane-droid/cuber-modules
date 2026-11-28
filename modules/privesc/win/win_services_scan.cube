@@ -1,0 +1,417 @@
+# win_services_scan.cube - privilege-escalation recon: enumerate Windows services,
+# resolve each binary path and test whether the CURRENT USER can modify the
+# service binary or the directory that contains it (unquoted-path / binary
+# replace hijacks). Zero fork: pure FFI (advapi32 SCM + kernel32 file tests),
+# no child process.
+#
+# Usage (cuber console):
+#   cube> runbc ./win_services_scan.cube
+# Standalone:
+#   cuber.exe win_services_scan.bc
+#
+# Output: operator-readable per-service block + hijack candidates summary.
+# Requires 64-bit cuber (FFI is 64-bit only) + POLY FFI (auto-enabled here).
+#
+# META name: win_services_scan
+# META desc: enumerate services and flag writable binary/dir hijack candidates, zero fork
+# META platform: windows
+# META pack: privesc
+
+lib("advapi32.dll")
+extern("SC_HANDLE WINAPI OpenSCManagerW(LPCWSTR lpMachineName, LPCWSTR lpDatabaseName, DWORD dwDesiredAccess)")
+extern("BOOL WINAPI EnumServicesStatusW(SC_HANDLE hSCManager, DWORD dwServiceType, DWORD dwServiceState, void* lpServices, DWORD cbBufSize, LPDWORD pcbBytesNeeded, LPDWORD lpServicesReturned, LPDWORD lpResumeHandle)")
+extern("SC_HANDLE WINAPI OpenServiceW(SC_HANDLE hSCManager, LPCWSTR lpServiceName, DWORD dwDesiredAccess)")
+extern("BOOL WINAPI QueryServiceConfigW(SC_HANDLE hService, void* lpServiceConfig, DWORD cbBufSize, LPDWORD pcbBytesNeeded)")
+extern("BOOL WINAPI CloseServiceHandle(SC_HANDLE hService)")
+lib("kernel32.dll")
+extern("LPWSTR WINAPI lstrcpynW(LPWSTR lpString1, LPCWSTR lpString2, int iMaxLength)")
+extern("HANDLE WINAPI CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, void* lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)")
+extern("BOOL WINAPI CloseHandle(HANDLE hObject)")
+extern("DWORD WINAPI GetFileAttributesW(LPCWSTR lpFileName)")
+
+# ---- constants ---------------------------------------------------------
+SC_MANAGER_ENUMERATE_SERVICE = 0x0004
+SERVICE_QUERY_CONFIG = 0x0001
+SERVICE_QUERY_STATUS = 0x0004
+SERVICE_WIN32 = 0x0030            # OWN_PROCESS | SHARE_PROCESS
+SERVICE_STATE_ALL = 0x0003
+ERROR_MORE_DATA = 234
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+FILE_SHARE_RW = 0x00000003
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_NORMAL = 0x00000080
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+INVALID_HANDLE = -1
+
+# ---- globals (V1: globals only) ----------------------------------------
+ws_total = 0        # services seen
+ws_hits = 0         # services with a writable dir or binary
+ws_errs = 0
+ws_gle = 0          # last gle recorded by ws_test_open_write
+
+
+def ws_wstr_at(p):
+    # native LPWSTR -> CUBE string (via lstrcpynW copy into our own buffer)
+    if p == 0:
+        return ""
+    ws_r_buf = mem.new(4096)
+    mem.fill(ws_r_buf, 0, 4096, 0)
+    ws_r_ok = lstrcpynW(mem.ptr(ws_r_buf), p, 2048)
+    if ws_r_ok == 0:
+        return ""
+    return enc.utf16lez_to_str(mem.read(ws_r_buf, 0, 4096), 0, 2048)
+
+
+def ws_slice(s, a, b):
+    # byte-offset slice of an ASCII-ish string
+    ws_sl_b = enc.utf8_bytes(s)
+    ws_sl_n = bytes.len(ws_sl_b)
+    ws_sl_a = a
+    ws_sl_e = b
+    if ws_sl_a < 0:
+        ws_sl_a = 0
+    if ws_sl_e > ws_sl_n:
+        ws_sl_e = ws_sl_n
+    if ws_sl_e <= ws_sl_a:
+        return ""
+    return enc.utf8_to_str(bytes.slice(ws_sl_b, ws_sl_a, ws_sl_e - ws_sl_a))
+
+
+def ws_dir_of(path):
+    # strip the last "\" component -> directory of the file
+    ws_d_n = len(path)
+    ws_d_i = ws_d_n - 1
+    while ws_d_i >= 0:
+        if text.find(ws_slice(path, ws_d_i, ws_d_i + 1), "\\", 0) == 0:
+            return ws_slice(path, 0, ws_d_i)
+        ws_d_i = ws_d_i - 1
+    return ""
+
+
+def ws_state_name(st):
+    if st == 1:
+        return "STOPPED"
+    if st == 2:
+        return "START_PENDING"
+    if st == 3:
+        return "STOP_PENDING"
+    if st == 4:
+        return "RUNNING"
+    if st == 5:
+        return "CONTINUE_PENDING"
+    if st == 6:
+        return "PAUSE_PENDING"
+    if st == 7:
+        return "PAUSED"
+    return "UNKNOWN"
+
+
+def ws_start_name(st):
+    if st == 2:
+        return "AUTO"
+    if st == 3:
+        return "DEMAND"
+    if st == 4:
+        return "DISABLED"
+    return "?"
+
+
+def ws_test_open_write(path, flags):
+    # returns 1 when CreateFileW(GENERIC_WRITE) on path succeeds (current user
+    # has WRITE access); 0 when denied; -1 when path does not exist.
+    # the glimpse of the failing write-open is kept in ws_gle for the report
+    ws_t_h = CreateFileW(path, GENERIC_WRITE, 0, 0, OPEN_EXISTING, flags, 0)
+    if ws_t_h == INVALID_HANDLE:
+        ws_gle = ffi.last_err()
+        ws_t_h2 = CreateFileW(path, GENERIC_READ, FILE_SHARE_RW, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+        if ws_t_h2 == INVALID_HANDLE:
+            return -1
+        CloseHandle(ws_t_h2)
+        return 0
+    CloseHandle(ws_t_h)
+    return 1
+
+
+def ws_test_file_exists(path):
+    # GetFileAttributesW-based: 1 when a FILE exists, 2 a DIRECTORY, 0 none
+    ws_e_a = GetFileAttributesW(path)
+    if ws_e_a == 4294967295:
+        return 0
+    ws_e_q = int(ws_e_a / 16)
+    ws_e_d = ws_e_q - int(ws_e_q / 2) * 2      # bit 4 = FILE_ATTRIBUTE_DIRECTORY
+    if ws_e_d == 1:
+        return 2
+    return 1
+
+
+def ws_resolve_bin(bin):
+    # resolve the executable the SCM will actually launch
+    #   quoted  : inside the quotes (never ambiguous)
+    #   unquoted: CreateProcess probes space-joined prefixes one by one;
+    #             we walk them the same way and record every existing
+    #             ANCESTOR directory where a planted "<prefix>.exe" would
+    #             win over the real binary (classic UNQUOTED PATH hijack).
+    # side effects (globals): ws_unquoted (0/1), ws_ambdirs ("\n"-joined dirs)
+    ws_unquoted = 0
+    ws_ambdirs = ""
+    ws_u_n = len(bin)
+    if ws_u_n == 0:
+        return ""
+    if text.startswith(bin, "\""):
+        ws_u_q = text.find(bin, "\"", 1)
+        if ws_u_q > 1:
+            return ws_slice(bin, 1, ws_u_q)
+        return ws_slice(bin, 1, ws_u_n)
+
+    # unquoted: prefix walk, mirroring CreateProcess probing
+    ws_u_rest = bin
+    ws_u_cand = ""
+    ws_u_found = ""
+    ws_u_go = 1
+    while ws_u_go == 1:
+        ws_u_sp = text.find(ws_u_rest, " ", 0)
+        if ws_u_sp < 0:
+            ws_u_tok = ws_u_rest
+            ws_u_rest = ""
+        else:
+            ws_u_tok = ws_slice(ws_u_rest, 0, ws_u_sp)
+            ws_u_rest = ws_slice(ws_u_rest, ws_u_sp + 1, len(ws_u_rest))
+        if ws_u_cand == "":
+            ws_u_cand = ws_u_tok
+        else:
+            ws_u_cand = ws_u_cand + " " + ws_u_tok
+            ws_unquoted = 1
+        if ws_test_file_exists(ws_u_cand) == 1:
+            ws_u_found = ws_u_cand
+            ws_u_go = 0
+        else:
+            # execution spot: planting "<cand>.exe" in the parent dir of
+            # this non-existing prefix would make it run first
+            ws_u_pd = ws_dir_of(ws_u_cand)
+            if ws_u_pd != "":
+                if ws_test_file_exists(ws_u_pd) == 2:
+                    if text.contains("\n" + ws_ambdirs + "\n", "\n" + ws_u_pd + "\n") == 0:
+                        if ws_ambdirs == "":
+                            ws_ambdirs = ws_u_pd
+                        else:
+                            ws_ambdirs = ws_ambdirs + "\n" + ws_u_pd
+        if ws_u_rest == "":
+            ws_u_go = 0
+    if ws_u_found != "":
+        return ws_u_found
+    return ws_u_cand
+
+
+def ws_hex2(n):
+    # two-digit hex of a small int (V1 has no % operator)
+    ws_h_s = "0123456789ABCDEF"
+    ws_h_hi = int(n / 16)
+    ws_h_lo = n - ws_h_hi * 16
+    return ws_slice(ws_h_s, ws_h_hi, ws_h_hi + 1) + ws_slice(ws_h_s, ws_h_lo, ws_h_lo + 1)
+
+
+def ws_svc_work(hSCM, namep, state, svc_type):
+    # per-service work (runs inside calltry + mem scope from ws_process).
+    # namep = native LPWSTR pointer into the enum buffer: the decode must
+    # happen HERE (inside the per-service scope), not in the caller loop -
+    # BCVM caps live mem handles at 256 and Win11 enumerates ~250 services.
+    ws_total = ws_total + 1
+    name = ws_wstr_at(namep)
+    if name == "":
+        return 0
+
+    ws_p_bin = "(config unavailable)"
+    ws_p_user = "?"
+    ws_p_start = -1
+    ws_p_writable_dir = -2
+    ws_p_writable_file = -2
+
+    ws_p_h = OpenServiceW(hSCM, name, SERVICE_QUERY_CONFIG + SERVICE_QUERY_STATUS)
+    if ws_p_h != 0:
+        ws_p_need = mem.new(4)
+        mem.set_le(ws_p_need, 0, 4, 0)
+        QueryServiceConfigW(ws_p_h, 0, 0, mem.ptr(ws_p_need))
+        ws_p_sz = mem.get_le(ws_p_need, 0, 4)
+        if ws_p_sz <= 0:
+            ws_p_sz = 64
+        if ws_p_sz > 16384:
+            ws_p_sz = 16384
+        ws_p_cfg = mem.new(ws_p_sz)
+        if QueryServiceConfigW(ws_p_h, mem.ptr(ws_p_cfg), ws_p_sz, mem.ptr(ws_p_need)) != 0:
+            ws_p_start = mem.get_le(ws_p_cfg, 4, 4)
+            ws_p_bin = ws_wstr_at(mem.get_le(ws_p_cfg, 16, 8))
+            ws_p_user = ws_wstr_at(mem.get_le(ws_p_cfg, 48, 8))
+        else:
+            ws_errs = ws_errs + 1
+        CloseServiceHandle(ws_p_h)
+
+    # resolve exe + writability (only for WIN32 services with a path)
+    ws_p_exe = ws_resolve_bin(ws_p_bin)
+    ws_p_dir = ""
+    if ws_p_exe != "":
+        if ws_test_file_exists(ws_p_exe) == 1:
+            ws_p_dir = ws_dir_of(ws_p_exe)
+            if ws_p_dir != "":
+                ws_p_writable_dir = ws_test_open_write(ws_p_dir, FILE_FLAG_BACKUP_SEMANTICS)
+            ws_p_writable_file = ws_test_open_write(ws_p_exe, FILE_ATTRIBUTE_NORMAL)
+
+    print("--- ", name, "  [", ws_state_name(state), " ", ws_start_name(ws_p_start), "]")
+    print("    binPath : ", ws_p_bin)
+    print("    account : ", ws_p_user)
+    if ws_p_dir == "":
+        print("    binary  : not found on disk (virtual path, driver or access denied)")
+    if ws_p_dir != "":
+        if ws_p_writable_dir == 1:
+            ws_hits = ws_hits + 1
+            print("    DIR     : ", ws_p_dir, " -> WRITABLE BY CURRENT USER")
+            print("    >>> HIJACK CANDIDATE - payload drop dir; run win_svc_hijack ", name, " <payload.exe> replace")
+        else:
+            if ws_p_writable_dir == 0:
+                print("    DIR     : ", ws_p_dir, " -> not writable (gle ", ws_gle, ")")
+            else:
+                print("    DIR     : ", ws_p_dir, " -> open failed")
+    if ws_p_writable_file == 1:
+        ws_hits = ws_hits + 1
+        print("    EXE     : ", ws_p_exe, " -> WRITABLE BY CURRENT USER")
+        print("    >>> HIJACK CANDIDATE - binary can be replaced: win_svc_hijack ", name, " <payload.exe> replace")
+    # unquoted service path class: is any ancestor planting dir writable?
+    if ws_unquoted == 1:
+        if ws_ambdirs != "":
+            ws_a_todo = ws_ambdirs
+            ws_a_win = ""
+            ws_a_i = 0
+            while ws_a_todo != "":
+                if ws_a_i > 24:
+                    break
+                ws_a_e = text.find(ws_a_todo, "\n", 0)
+                if ws_a_e < 0:
+                    ws_a_dir = ws_a_todo
+                    ws_a_todo = ""
+                else:
+                    ws_a_dir = ws_slice(ws_a_todo, 0, ws_a_e)
+                    ws_a_todo = ws_slice(ws_a_todo, ws_a_e + 1, len(ws_a_todo))
+                if ws_a_dir != "":
+                    if ws_test_open_write(ws_a_dir, FILE_FLAG_BACKUP_SEMANTICS) == 1:
+                        ws_a_win = ws_a_win + ws_a_dir + " "
+                ws_a_i = ws_a_i + 1
+            print("    UNQUOTED binPath with spaces - CreateProcess probes prefixes")
+            if ws_a_win == "":
+                print("    planting dirs: none writable (all denied)")
+            if ws_a_win != "":
+                ws_hits = ws_hits + 1
+                print("    planting dirs WRITABLE: ", ws_a_win)
+                print("    >>> UNQUOTED PATH HIJACK - plant '<first token>.exe' in the writable dir,")
+                print("        then restart the service (win_svc_hijack ", name, " <payload> restart)")
+    return 0
+
+
+def ws_process(hSCM, namep, state, svc_type, idx):
+    # guarded per-service entry:
+    #  - mem.scope_push/pop frees every buffer allocated for THIS service
+    #    (BCVM caps live mem handles at 256: without the pop, ~5 handles
+    #    leaked per service and mem.new -> "host call failed" (8) on hosts
+    #    with many services - seen on real Win11, invisible under wine)
+    #  - calltry(ws_svc_work, ...) swallows any host-call failure raised by
+    #    a probe/config read: the job prints "skipped (error N)" and the
+    #    enumeration CONTINUES (exit 0 kept for the operator capture)
+    ws_g_d0 = mem.scope_push()
+    ws_g_r = calltry(ws_svc_work, hSCM, namep, state, svc_type)
+    ws_g_e = geterr()
+    # pop back to the PRE-push depth, absorbing any inner scope level that a
+    # raise inside a raw wrapper left pushed. NB: scope_push() returns the
+    # new DEPTH, scope_pop() returns the number of FREED handles - so the
+    # depth is re-read with a probe push and the pop count computed from it.
+    ws_g_n = mem.scope_push()
+    ws_g_popn = ws_g_n - ws_g_d0 + 1
+    while ws_g_popn > 0:
+        mem.scope_pop()
+        ws_g_popn = ws_g_popn - 1
+    if type(ws_g_r) != 1:
+        ws_errs = ws_errs + 1
+        print("--- service #", idx, " -> SKIPPED (error ", ws_g_e, " during probe/config)")
+    return 0
+
+
+def main():
+    config.set("POLY", "FFI", 1)
+
+    if sys.platform() != "windows":
+        print("win_services_scan: windows-only module (SCM/advapi32)")
+        return 1
+    if sys.ptr_size() != 8:
+        print("win_services_scan: FFI requires a 64-bit cuber build")
+        return 1
+
+    ws_m_h = OpenSCManagerW(0, 0, SC_MANAGER_ENUMERATE_SERVICE)
+    if ws_m_h == 0:
+        print("win_services_scan: OpenSCManagerW failed, gle=", ffi.last_err())
+        return 1
+
+    print("== win_services_scan ==")
+
+    # flush leftover handles/scope depth from previously crashed jobs
+    # (the agent VM persists across jobs; leaked non-persistent handles
+    # otherwise fill the 256-slot table and every probe fails with error 8)
+    ws_m_d = mem.scope_push()
+    while ws_m_d > 1:
+        mem.scope_pop()
+        ws_m_d = ws_m_d - 1
+    mem.scope_pop()
+
+    ws_m_buf = mem.new(65536)
+    ws_m_need = mem.new(4)
+    ws_m_ret = mem.new(4)
+    ws_m_res = mem.new(4)
+    mem.set_le(ws_m_res, 0, 4, 0)
+    ws_m_done = 0
+    ws_m_cap = 0
+
+    while ws_m_done == 0:
+        if ws_m_cap >= 8:
+            print("(buffer growth capped; enumerated iterations: ", ws_m_cap, ")")
+            ws_m_done = 1
+            break
+        mem.set_le(ws_m_need, 0, 4, 0)
+        mem.set_le(ws_m_ret, 0, 4, 0)
+        ws_m_ok = EnumServicesStatusW(ws_m_h, SERVICE_WIN32, SERVICE_STATE_ALL,
+                                       mem.ptr(ws_m_buf), mem.size(ws_m_buf),
+                                       mem.ptr(ws_m_need), mem.ptr(ws_m_ret), mem.ptr(ws_m_res))
+        if ws_m_ok == 0:
+            if ffi.last_err() == ERROR_MORE_DATA:
+                # grow the buffer and retry (resume handle keeps our position)
+                ws_m_grow = mem.get_le(ws_m_need, 0, 4)
+                if ws_m_grow <= 0:
+                    ws_m_grow = 65536
+                if ws_m_grow > 1048576:
+                    print("win_services_scan: SCM buffer request too large, abort")
+                    ws_m_done = 1
+                    break
+                ws_m_buf = mem.new(ws_m_grow + 4096)
+                ws_m_cap = ws_m_cap + 1
+                continue
+            print("win_services_scan: EnumServicesStatusW failed, gle=", ffi.last_err())
+            ws_m_done = 1
+            break
+
+        # drain the returned entries
+        ws_m_n = mem.get_le(ws_m_ret, 0, 4)
+        ws_m_i = 0
+        while ws_m_i < ws_m_n:
+            ws_m_base = ws_m_i * 48
+            ws_m_namep = mem.get_le(ws_m_buf, ws_m_base, 8)
+            ws_m_state = mem.get_le(ws_m_buf, ws_m_base + 20, 4)
+            ws_m_type = mem.get_le(ws_m_buf, ws_m_base + 16, 4)
+            if ws_m_namep != 0:
+                ws_process(ws_m_h, ws_m_namep, ws_m_state, ws_m_type, ws_m_i)
+            ws_m_i = ws_m_i + 1
+
+        ws_m_done = 1
+
+    print("== total services: ", ws_total, " (errors: ", ws_errs, ")")
+    print("== hijack candidates (writable dir or binary): ", ws_hits)
+    CloseServiceHandle(ws_m_h)
+    return 0
+
+
+main()

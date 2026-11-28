@@ -1,0 +1,41 @@
+# https - TLS staging through the runner's http hostcall (namespace: https).
+#
+# Unlike http.cube (raw TCP through net.*), this goes through the
+# HTTP_REQUEST hostcall: the TLS handshake is done by the runner's HTTP
+# backend (WinHTTP on Windows, libcurl on a curl-enabled linux build).
+# Runner requirement: an HTTP-enabled build (BCVM_ENABLE_WINHTTP /
+# BCVM_ENABLE_CURL). Self-signed servers are accepted when the lab
+# posture keeps allow_insecure_tls ON (the default); with the policy off,
+# normal certificate verification applies.
+#
+#   buf = https.get(url)        # e.g. "https://198.51.100.5:8444/sc.bin"
+#     -> mem handle holding the BODY (no headers), or 0 on failure
+#   https.len    = body length
+#   https.status = HTTP status code (int), e.g. 200
+#   https.err    = "" when OK, else a short reason
+
+len = 0
+status = 0
+err = ""
+
+
+def get(url):
+    # GET <url> through the runner's HTTP backend; returns the body in a
+    # fresh mem buffer, or 0.
+    err = ""
+    len = 0
+    status = 0
+    hs_code = http.request_status("GET", url)
+    if istype(hs_code, types.INT):
+        status = hs_code
+    else:
+        err = "http hostcall fault (HTTP-enabled runner required)"
+        return 0
+    hs_body = http.request_body("GET", url)
+    if bytes.len(hs_body) == 0:
+        err = "empty body (status " + str(status) + ")"
+        return 0
+    hs_buf = mem.new(bytes.len(hs_body))
+    mem.write(hs_buf, 0, hs_body)
+    len = bytes.len(hs_body)
+    return hs_buf

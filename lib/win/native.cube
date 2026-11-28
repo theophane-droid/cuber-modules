@@ -1,0 +1,101 @@
+# native - native (API-allocated) memory reads, windows (namespace: native).
+#
+# FFI calls hand back pointers into memory the API allocated (wldap32
+# PWSTRs, NetApi32 buffers): NOT VM mem handles, so bytes.* cannot touch
+# them. The bridge is ReadProcessMemory on the current process (pseudo
+# handle) - extracted from cred/win_ad_ldap (wl_walloc/wl_w2s/...) and
+# the ad builtin.
+#
+#   native.w(s)          -> pointer to a NUL-terminated UTF-16 string
+#                           (mem handle kept alive by the caller's scope)
+#   native.a(s)          -> pointer to a NUL-terminated ANSI string
+#   native.read(p, n)    -> n bytes at native address p (empty on failure)
+#   native.wstr(p)       -> native W string -> str (lstrlenW + read)
+#   native.astr(p)       -> native ANSI string -> str (lstrlenA + read)
+#   native.ptr(addr)     -> the 8-byte pointer stored at native addr
+#
+# Locals are flat globals V1: each function prefixes its locals
+# (w_/a_/r_/ws_/as_/p_); the pseudo-handle is cached in .proc.
+
+#import types
+
+lib("kernel32.dll")
+extern("void* GetCurrentProcess()")
+extern("int ReadProcessMemory(void* hproc, void* base, void* dst, unsigned long long n, void* got)")
+extern("int lstrlenW(void* s)")
+extern("int lstrlenA(void* s)")
+
+proc = 0
+
+
+def _hproc():
+    # current process pseudo-handle, resolved once
+    if proc == 0:
+        proc = GetCurrentProcess()
+    return proc
+
+
+def w(s):
+    # str -> native pointer to a NUL-terminated UTF-16 string
+    w_b = enc.utf16lez(s)
+    w_m = mem.new(bytes.len(w_b))
+    mem.write(w_m, 0, w_b)
+    return mem.ptr(w_m)
+
+
+def a(s):
+    # str -> native pointer to a NUL-terminated ANSI string
+    a_b = enc.utf8_bytes(s)
+    a_m = mem.new(bytes.len(a_b) + 1)
+    mem.write(a_m, 0, a_b)
+    mem.set_le(a_m, bytes.len(a_b), 1, 0)
+    return mem.ptr(a_m)
+
+
+def read(p, n):
+    # n bytes of native memory -> bytes (empty on failure)
+    if p == 0:
+        return bytes.new(0)
+    r_buf = mem.new(n)
+    r_r = ReadProcessMemory(_hproc(), p, mem.ptr(r_buf), n, 0)
+    if istype(r_r, types.INT):
+        if r_r != 0:
+            return mem.read(r_buf, 0, n)
+    return bytes.new(0)
+
+
+def wstr(p):
+    # native NUL-terminated UTF-16 string -> str
+    if p == 0:
+        return ""
+    ws_n = lstrlenW(p)
+    if istype(ws_n, types.INT):
+        if ws_n > 0:
+            ws_b = read(p, (ws_n + 1) * 2)
+            if bytes.len(ws_b) >= 2:
+                return enc.utf16lez_to_str(ws_b)
+    return ""
+
+
+def astr(p):
+    # native NUL-terminated ANSI string -> str (NUL excluded: utf8_to_str
+    # does not stop at a terminator, unlike utf16lez_to_str)
+    if p == 0:
+        return ""
+    as_n = lstrlenA(p)
+    if istype(as_n, types.INT):
+        if as_n > 0:
+            as_b = read(p, as_n)
+            if bytes.len(as_b) >= 1:
+                return enc.utf8_to_str(as_b)
+    return ""
+
+
+def ptr(addr):
+    # the 8-byte pointer value stored at native address `addr`
+    p_buf = mem.new(8)
+    p_r = ReadProcessMemory(_hproc(), addr, mem.ptr(p_buf), 8, 0)
+    if istype(p_r, types.INT):
+        if p_r != 0:
+            return mem.get_le(p_buf, 0, 8)
+    return 0

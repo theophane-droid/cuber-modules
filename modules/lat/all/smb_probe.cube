@@ -1,0 +1,138 @@
+# smb_probe.cube - minimal SMB client (bytecode-only): NEGOTIATE round trip
+# against any SMB endpoint, in the exact shape of a native Windows client.
+# First stone of the ntlm-relay chain:
+#   coerce (DCERPC over SMB) -> relay (SMB listener challenge-fwd)
+#
+# Transport findings (validated live against SRV01/DC01 + pktmon traces):
+#   - this srvnet stack expects NBT-style framing: a 4-byte big-endian
+#     length prefix (type 00 + 24-bit len) precedes EVERY SMB message on
+#     port 445 (bare packets = TCP RST);
+#   - it also rejects a bare SMB2 NEGOTIATE with STATUS_INVALID_PARAMETER
+#     (0xC000000D): the accepted entry is the SMB1-compat NEGOTIATE whose
+#     dialect list tails with "SMB 2.002" + "SMB 2.???" (what Windows
+#     clients themselves send - replica below, byte-exact);
+#   - the server answers an SMB2 NEGOTIATE response: dialect 0x02FF means
+#     "2.???" = SMB2+ active. securityMode bit1 = signing REQUIRED -> an
+#     SMB-relay against THAT host is dead (the DC forces it, members don't).
+#
+# Runner requirement: built after b5e7f84 (net.send accepts BYTES +
+# net.recv_bytes hostcall).
+#
+# META name: smb_probe
+# META desc: SMB negotiate round trip from bytecode, native-shaped (relay stone 1)
+# META platform: any
+# META pack: lat
+# META arg: host "SMB endpoint" required
+# META arg: port "TCP port" default=445
+
+# SMB1-compat NEGOTIATE replica (73B, byte-exact capture of a native flow):
+# NBT(69) + SMB1 header (cmd 0x72 negotiate, MID 0xfeff) + dialects
+# "NT LM 0.12" / "SMB 2.002" / "SMB 2.???" - the Windows client entry shape.
+#import num
+#import str
+NP_HEX = "00000045" \
+       + "ff534d4272000000001853c8" \
+       + "00000000000000000000000" \
+       + "0fffffffe00000000" \
+       + "002200024e54204c4d20302e3132" \
+       + "0002534d4220322e3030320002534d4220322e3f3f3f00"
+
+SP_BUFSZ = 65536
+
+def _sp_dialect_txt(n):
+    if n == 0x02FF:
+        return "2.??? (SMB2+ active)"
+    if n == 0x0311:
+        return "3.1.1"
+    if n == 0x0302:
+        return "3.0.2"
+    if n == 0x0300:
+        return "3.0"
+    if n == 0x0210:
+        return "2.1"
+    if n == 0x0202:
+        return "2.0.2"
+    return str(n)
+
+def _sp_recv_nbt(sp_sock, sp_buf, sp_start):
+    # read one NBT-framed SMB message into sp_buf at sp_start.
+    # 4-byte header: type 00 + 24-bit big-endian length, then the message.
+    # returns the new write offset (0 bytes read -> returns sp_start).
+    sp_w = sp_start
+    sp_hdr = bytes.from_hex("")
+    while net.poll(sp_sock, 1000) == 1:
+        sp_more = net.recv_bytes(sp_sock, 4)
+        if bytes.len(sp_more) == 4:
+            sp_hdr = sp_more
+            break
+        if bytes.len(sp_more) == 0:
+            break
+    if bytes.len(sp_hdr) != 4:
+        return sp_w
+    # decode 24-bit BE length from the hex of the header (no bit ops in V1)
+    sp_hx = bytes.to_hex(sp_hdr)
+    sp_len = num.hex2(str.slice(sp_hx, 2, 4)) * 65536 \
+           + num.hex2(str.slice(sp_hx, 4, 6)) * 256 \
+           + num.hex2(str.slice(sp_hx, 6, 8))
+    mem.write(sp_buf, sp_w, sp_hdr)
+    sp_w = sp_w + 4
+    while sp_len > 0:
+        if net.poll(sp_sock, 1000) != 1:
+            break
+        sp_more = net.recv_bytes(sp_sock, sp_len)
+        sp_got = bytes.len(sp_more)
+        if sp_got == 0:
+            break
+        mem.write(sp_buf, sp_w, sp_more)
+        sp_w = sp_w + sp_got
+        sp_len = sp_len - sp_got
+    return sp_w
+
+def main():
+    sp_host = args.get(0)
+    sp_port = 445
+    if args.count() >= 2:
+        sp_port = args.get_int(1, 445)
+    print("[smb_probe] connecting to " + sp_host + ":" + str(sp_port))
+    sp_sock = net.connect(sp_host, str(sp_port))
+    if sp_sock == 0 - 1:
+        print("[smb_probe] connect failed")
+        return 1
+    sp_pkt = bytes.from_hex(NP_HEX)
+    sp_n = net.send(sp_sock, sp_pkt)
+    print("[smb_probe] sent SMB1-compat negotiate (" + str(bytes.len(sp_pkt)) + "B, rc=" + str(sp_n) + ")")
+    sp_buf = mem.new(SP_BUFSZ)
+    sp_off = _sp_recv_nbt(sp_sock, sp_buf, 0)
+    print("[smb_probe] received " + str(sp_off) + " bytes (NBT-framed)")
+    if sp_off == 0:
+        print("[smb_probe] NO DATA - target RST'd or a filter reset the connection")
+        net.close(sp_sock)
+        return 1
+    sp_h = bytes.to_hex(mem.read(sp_buf, 0, sp_off))
+    print("[smb_probe] hex: " + str.slice(sp_h, 0, 160))
+    if sp_off < 72:
+        print("[smb_probe] short answer - cannot parse")
+        net.close(sp_sock)
+        return 1
+    # SMB2 message behind the 4-byte NBT prefix
+    sp_status = mem.get_le(sp_buf, 4 + 8, 4)
+    sp_cmd = mem.get_le(sp_buf, 4 + 12, 2)
+    sp_sec = mem.get_le(sp_buf, 4 + 66, 2)
+    sp_dialect = mem.get_le(sp_buf, 4 + 68, 2)
+    print("[smb_probe] cmd=" + str(sp_cmd) + " (0=negotiate) status=" + str(sp_status))
+    print("[smb_probe] dialect=" + _sp_dialect_txt(sp_dialect)
+          + " securityMode=" + str(sp_sec) + " (bit0 signing enabled, bit1 REQUIRED)")
+    # bit1 of secmode: int(sqrt) via integer division
+    sp_q = sp_sec / 2
+    sp_sign_req = sp_q - 2 * (sp_q / 2)
+    if sp_sign_req == 1:
+        print("[smb_probe] SIGNING REQUIRED -> an SMB relay against this host will FAIL")
+    else:
+        print("[smb_probe] signing optional -> this host is a viable SMB relay target")
+    net.close(sp_sock)
+    print("___JSON___{\"type\":\"smb_probe\",\"host\":\"" + sp_host
+          + "\",\"dialect\":" + str(sp_dialect) + ",\"secmode\":" + str(sp_sec)
+          + ",\"signing_required\":" + str(sp_sign_req) + "}")
+    return 0
+
+main()

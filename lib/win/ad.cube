@@ -1,0 +1,314 @@
+# ad - Active Directory recon over NetApi32, windows (namespace: ad).
+#
+# Extracted from the console builtin (agents/builtins/win/ad.cube) so
+# pack modules get the same enumeration as a scripted, ___JSON___-emitting
+# job. Zero fork: raw NetApi32 FFI, API buffers read back through the
+# native lib (ReadProcessMemory bridge).
+#
+#   ad.dc(domain)        DsGetDcNameA: locate the DC of `domain` (empty =
+#                        the machine's primary domain). Prints the DC
+#                        block, returns 0 ok / error code (1355 = not
+#                        domain-joined / no such domain).
+#   ad.users(server)     NetUserEnum level 0: account names; `server` is
+#                        "" for the local SAM or "\\DC01.corp.lab" for a
+#                        domain SAM. Emits one [user] line + ___JSON___
+#                        per account; returns the count.
+#   ad.groups(server)    NetGroupEnum level 0 (domain global groups).
+#   ad.localgroups(server)  NetLocalGroupEnum level 0.
+#   ad.shares(server)    NetShareEnum level 1: name, type, remark.
+#   ad.sessions(server) NetSessionEnum level 10: WHO is connected right
+#                        now - prime purple telemetry.
+#   ad.user(server, name)  NetUserGetInfo level 1: one account's details.
+#   ad.default_server() -> the "\\DC01.corp.lab" of the machine's primary
+#                        domain ("" when not joined) - the default server
+#                        argument for the enum calls above.
+#   ad.uac_flags(uac)   -> notable UAC flags as a short string (silent)
+#   ad.sens(desc)       -> suspicious-word count in a description (silent)
+#
+# Locals are flat globals V1: each function prefixes its locals
+# (dv_/dc_/en_/ls_/sh_/ss_/ug_); parameters never reuse owned names.
+
+#import native
+
+lib("netapi32.dll")
+extern("int DsGetDcNameA(void* computer, void* domain, void* guid, void* site, int flags, void* info)")
+extern("int NetUserEnum(void* server, int level, int filter, void* buf, int pref, void* nread, void* total, void* resume)")
+extern("int NetUserGetInfo(void* server, void* username, int level, void* buf)")
+extern("int NetGroupEnum(void* server, int level, void* buf, int pref, void* nread, void* total, void* resume)")
+extern("int NetLocalGroupEnum(void* server, int level, void* buf, int pref, void* nread, void* total, void* resume)")
+extern("int NetShareEnum(void* server, int level, void* buf, int pref, void* nread, void* total, void* resume)")
+extern("int NetSessionEnum(void* server, void* base, void* user, int level, void* buf, int pref, void* nread, void* total, void* resume)")
+extern("int NetApiBufferFree(void* buf)")
+
+
+def _srv(server):
+    # server argument: NULL(0) for the local SAM, else a W string pointer
+    if server == "":
+        return 0
+    return native.w(server)
+
+
+def default_server():
+    # the DC of the machine's primary domain as "\\DC01.corp.lab"; "" on
+    # failure (not joined / no DC reachable)
+    dv_bp = mem.new(8)
+    dv_rc = DsGetDcNameA(0, 0, 0, 0, 0, mem.ptr(dv_bp))
+    if dv_rc != 0:
+        return ""
+    dv_p = mem.get_le(dv_bp, 0, 8)
+    dv_head = native.read(dv_p, 64)
+    dv_s = native.astr(bytes.get_le(dv_head, 0, 8))
+    NetApiBufferFree(dv_p)
+    return dv_s
+
+
+def _share_type(st_t):
+    # SHARE_INFO_1 type bits -> short tag
+    st_v = st_t
+    while st_v >= 2147483648:
+        st_v = st_v - 2147483648
+    if st_v == 0:
+        return "disk"
+    if st_v == 1:
+        return "print"
+    if st_v == 2:
+        return "device"
+    if st_v == 3:
+        return "ipc"
+    return "?"
+
+
+def _priv_name(pv_p):
+    # USER_INFO_1 priv field -> tag
+    if pv_p == 0:
+        return "guest"
+    if pv_p == 1:
+        return "user"
+    if pv_p == 2:
+        return "admin"
+    return "?"
+
+
+def _emit_names(en_srv, en_kind, en_api):
+    # generic level-0 paging wrapper around the NetXxxEnum family; the
+    # entries are plain LPWSTR rows. Emits one line per name; returns
+    # the count read.
+    en_bp = mem.new(8)
+    en_nr = mem.new(8)
+    en_tot = mem.new(8)
+    en_res = mem.new(8)
+    en_pages = 0
+    en_sum = 0
+    en_done = 0
+    while en_done == 0:
+        mem.set_le(en_bp, 0, 8, 0)
+        mem.set_le(en_nr, 0, 8, 0)
+        en_rc = 0
+        if en_kind == "users":
+            en_rc = NetUserEnum(en_srv, 0, 0, mem.ptr(en_bp), 1048576, mem.ptr(en_nr), mem.ptr(en_tot), mem.ptr(en_res))
+        else:
+            if en_kind == "groups":
+                en_rc = NetGroupEnum(en_srv, 0, mem.ptr(en_bp), 1048576, mem.ptr(en_nr), mem.ptr(en_tot), mem.ptr(en_res))
+            else:
+                en_rc = NetLocalGroupEnum(en_srv, 0, mem.ptr(en_bp), 1048576, mem.ptr(en_nr), mem.ptr(en_tot), mem.ptr(en_res))
+        if en_rc != 0:
+            if en_rc != 234:
+                print("[ad] " + en_api + " rc=" + str(en_rc) + " (50=not supported by the host, 5=access denied)")
+                en_done = 1
+        en_n = mem.get_le(en_nr, 0, 8)
+        if en_n > 0:
+            en_rows = native.read(mem.get_le(en_bp, 0, 8), 8 * en_n)
+            en_i = 0
+            while en_i < en_n:
+                en_name = native.wstr(bytes.get_le(en_rows, 8 * en_i, 8))
+                if en_name != "":
+                    print("[" + en_kind + "] " + en_name)
+                    print("___JSON___{\"type\":\"ad_" + en_kind + "\",\"name\":\"" + en_name + "\"}")
+                en_i = en_i + 1
+            NetApiBufferFree(mem.get_le(en_bp, 0, 8))
+        en_sum = en_sum + en_n
+        if en_n == 0:
+            en_done = 1
+        if mem.get_le(en_res, 0, 8) == 0:
+            en_done = 1
+        if en_pages >= 256:
+            en_done = 1
+        en_pages = en_pages + 1
+    return en_sum
+
+
+def users(server):
+    # NetUserEnum level 0 ("" = local SAM); returns the count
+    return _emit_names(_srv(server), "users", "NetUserEnum")
+
+
+def groups(server):
+    # NetGroupEnum level 0 (domain global groups); returns the count
+    return _emit_names(_srv(server), "groups", "NetGroupEnum")
+
+
+def localgroups(server):
+    # NetLocalGroupEnum level 0; returns the count
+    return _emit_names(_srv(server), "localgroups", "NetLocalGroupEnum")
+
+
+def shares(server):
+    # NetShareEnum level 1 -> SHARE_INFO_1 rows (24 bytes): name ptr@0,
+    # type u32@8, remark ptr@16. Emits per share; returns the count.
+    sh_bp = mem.new(8)
+    sh_nr = mem.new(8)
+    sh_tot = mem.new(8)
+    sh_res = mem.new(8)
+    sh_srv = _srv(server)
+    sh_pages = 0
+    sh_done = 0
+    sh_sum = 0
+    while sh_done == 0:
+        mem.set_le(sh_bp, 0, 8, 0)
+        mem.set_le(sh_nr, 0, 8, 0)
+        sh_rc = NetShareEnum(sh_srv, 1, mem.ptr(sh_bp), 1048576, mem.ptr(sh_nr), mem.ptr(sh_tot), mem.ptr(sh_res))
+        if sh_rc != 0:
+            if sh_rc != 234:
+                print("[ad] NetShareEnum rc=" + str(sh_rc))
+                sh_done = 1
+        sh_n = mem.get_le(sh_nr, 0, 8)
+        if sh_n > 0:
+            sh_rows = native.read(mem.get_le(sh_bp, 0, 8), 24 * sh_n)
+            sh_i = 0
+            while sh_i < sh_n:
+                sh_name = native.wstr(bytes.get_le(sh_rows, 24 * sh_i, 8))
+                sh_type = _share_type(bytes.get_le(sh_rows, 24 * sh_i + 8, 4))
+                sh_rem = native.wstr(bytes.get_le(sh_rows, 24 * sh_i + 16, 8))
+                print("[share] " + sh_name + "  " + sh_type + "  " + sh_rem)
+                print("___JSON___{\"type\":\"ad_share\",\"name\":\"" + sh_name + "\",\"stype\":\"" + sh_type + "\",\"remark\":\"" + sh_rem + "\"}")
+                sh_i = sh_i + 1
+            NetApiBufferFree(mem.get_le(sh_bp, 0, 8))
+        sh_sum = sh_sum + sh_n
+        if sh_n == 0:
+            sh_done = 1
+        if mem.get_le(sh_res, 0, 8) == 0:
+            sh_done = 1
+        if sh_pages >= 64:
+            sh_done = 1
+        sh_pages = sh_pages + 1
+    return sh_sum
+
+
+def sessions(server):
+    # NetSessionEnum level 10 -> SESSION_INFO_10 rows (24 bytes):
+    # client ptr@0, user ptr@8, time u32@16, idle u32@20. Emits per
+    # session; returns the count.
+    ss_bp = mem.new(8)
+    ss_nr = mem.new(8)
+    ss_tot = mem.new(8)
+    ss_res = mem.new(8)
+    ss_rc = NetSessionEnum(_srv(server), 0, 0, 10, mem.ptr(ss_bp), 1048576, mem.ptr(ss_nr), mem.ptr(ss_tot), mem.ptr(ss_res))
+    if ss_rc != 0:
+        if ss_rc != 234:
+            print("[ad] NetSessionEnum rc=" + str(ss_rc) + " (2141=server service not started, 5=access denied)")
+            return 0
+    ss_n = mem.get_le(ss_nr, 0, 8)
+    if ss_n > 0:
+        ss_rows = native.read(mem.get_le(ss_bp, 0, 8), 24 * ss_n)
+        ss_i = 0
+        while ss_i < ss_n:
+            ss_cli = native.wstr(bytes.get_le(ss_rows, 24 * ss_i, 8))
+            ss_usr = native.wstr(bytes.get_le(ss_rows, 24 * ss_i + 8, 8))
+            ss_time = bytes.get_le(ss_rows, 24 * ss_i + 16, 4)
+            ss_idle = bytes.get_le(ss_rows, 24 * ss_i + 20, 4)
+            print("[session] " + ss_cli + "  " + ss_usr + "  active=" + str(ss_time) + "s idle=" + str(ss_idle) + "s")
+            print("___JSON___{\"type\":\"ad_session\",\"client\":\"" + ss_cli + "\",\"user\":\"" + ss_usr + "\",\"active\":" + str(ss_time) + ",\"idle\":" + str(ss_idle) + "}")
+            ss_i = ss_i + 1
+        NetApiBufferFree(mem.get_le(ss_bp, 0, 8))
+    return ss_n
+
+
+def dc(domain):
+    # DsGetDcNameA -> DOMAIN_CONTROLLER_INFOA, x64 layout:
+    # DcName ptr@0, DcAddr ptr@8, Guid@16, Domain ptr@32, Forest ptr@40,
+    # DcSite ptr@48, ClientSite ptr@56. Prints the block; returns 0 ok.
+    dc_bp = mem.new(8)
+    dc_rc = DsGetDcNameA(0, native.a(domain), 0, 0, 0, mem.ptr(dc_bp))
+    if dc_rc != 0:
+        if dc_rc == 1355:
+            print("[ad] 1355 - no such domain / host is not domain-joined")
+            return dc_rc
+        print("[ad] DsGetDcNameA rc=" + str(dc_rc))
+        return dc_rc
+    dc_p = mem.get_le(dc_bp, 0, 8)
+    dc_head = native.read(dc_p, 64)
+    dc_name = native.astr(bytes.get_le(dc_head, 0, 8))
+    dc_addr = native.astr(bytes.get_le(dc_head, 8, 8))
+    dc_dom = native.astr(bytes.get_le(dc_head, 32, 8))
+    dc_for = native.astr(bytes.get_le(dc_head, 40, 8))
+    dc_site = native.astr(bytes.get_le(dc_head, 48, 8))
+    dc_csite = native.astr(bytes.get_le(dc_head, 56, 8))
+    print("dc          " + dc_name)
+    print("dc_addr     " + dc_addr)
+    print("domain      " + dc_dom)
+    print("forest      " + dc_for)
+    print("dc_site     " + dc_site)
+    print("client_site " + dc_csite)
+    print("___JSON___{\"type\":\"ad_dc\",\"dc\":\"" + dc_name + "\",\"addr\":\"" + dc_addr + "\",\"domain\":\"" + dc_dom + "\",\"forest\":\"" + dc_for + "\",\"dc_site\":\"" + dc_site + "\",\"client_site\":\"" + dc_csite + "\"}")
+    NetApiBufferFree(dc_p)
+    return 0
+
+
+def user(server, name):
+    # NetUserGetInfo level 1 -> USER_INFO_1, x64 layout:
+    # name ptr@0, password_age u32@8, priv u32@12, home ptr@16,
+    # comment ptr@24, flags u32@32, script ptr@40. Prints; returns 0 ok.
+    if name == "":
+        print("[ad] usage - ad.user(server, name) needs a name")
+        return 1
+    ug_bp = mem.new(8)
+    ug_rc = NetUserGetInfo(_srv(server), native.w(name), 1, mem.ptr(ug_bp))
+    if ug_rc != 0:
+        print("[ad] NetUserGetInfo rc=" + str(ug_rc) + " (2224=not found)")
+        return ug_rc
+    ug_p = mem.get_le(ug_bp, 0, 8)
+    ug_row = native.read(ug_p, 48)
+    ug_name = native.wstr(bytes.get_le(ug_row, 0, 8))
+    ug_priv = _priv_name(bytes.get_le(ug_row, 12, 4))
+    print("name        " + ug_name)
+    print("priv        " + ug_priv)
+    print("pw_age      " + str(bytes.get_le(ug_row, 8, 4)) + "s")
+    print("home        " + native.wstr(bytes.get_le(ug_row, 16, 8)))
+    print("comment     " + native.wstr(bytes.get_le(ug_row, 24, 8)))
+    print("script      " + native.wstr(bytes.get_le(ug_row, 40, 8)))
+    print("flags       " + bytes.to_hex(bytes.slice(ug_row, 32, 4)))
+    print("___JSON___{\"type\":\"ad_user\",\"name\":\"" + ug_name + "\",\"priv\":\"" + ug_priv + "\",\"pw_age\":" + str(bytes.get_le(ug_row, 8, 4)) + "}")
+    NetApiBufferFree(ug_p)
+    return 0
+
+
+def uac_flags(uac):
+    # notable UAC flags as a short string (no bitwise ops: division tests)
+    uf_f = ""
+    if uac - (uac / 2) * 2 != 0:
+        uf_f = uf_f + "DISABLED,"
+    if uac - (uac / 32) * 32 >= 16:
+        uf_f = uf_f + "PASSWD_NOTREQD,"
+    if uac - (uac / 65536) * 65536 >= 32768:
+        uf_f = uf_f + "DONT_EXPIRE_PASSWD,"
+    if uac - (uac / 4194304) * 4194304 >= 2097152:
+        uf_f = uf_f + "DONT_REQ_PREAUTH(asreproast),"
+    if uac - (uac / 2147483648) * 2147483648 >= 1073741824:
+        uf_f = uf_f + "MUST_CHANGE_PW,"
+    return uf_f
+
+
+def sens(desc):
+    # suspicious words in a description (no 'or' in CUBE: if cascade)
+    sn_s = 0
+    if text.find(desc, "ass") >= 0:
+        sn_s = 1
+    if text.find(desc, "cret") >= 0:
+        sn_s = sn_s + 1
+    if text.find(desc, "wd:") >= 0:
+        sn_s = sn_s + 1
+    if text.find(desc, "wd ") >= 0:
+        sn_s = sn_s + 1
+    if text.find(desc, "mot de passe") >= 0:
+        sn_s = sn_s + 1
+    return sn_s

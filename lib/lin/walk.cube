@@ -1,0 +1,53 @@
+# walk - recursive filesystem walk for linux FFI scanners (namespace: walk).
+#
+# lin_cred_scan and lin_suid_find both walk trees with opendir/readdir_r
+# and an iterative BFS queue; the queue, the stat-kind probe and the
+# path slicing lived twice. Factored once here. The directory LISTING
+# loop itself stays in the modules (their filtering differs and V1 has
+# no callbacks).
+#
+#   walk.push(path)   append a directory to the BFS queue
+#   walk.pop()        -> the next queued path, "" when the queue is empty
+#   walk.kind(path)   -> stat file type: 8 regular, 4 directory, -1 error
+#                        (a shared struct stat buffer: call it from ONE
+#                        place at a time, not interleaved)
+#   walk.init()       allocate the stat buffer (call once in main)
+
+#import str
+#import types
+
+queue = ""
+statbuf = 0
+
+
+def init():
+    statbuf = mem.new(256)
+
+
+def push(path):
+    queue = queue + path + "\n"
+
+
+def pop():
+    # next queued path ("" when empty); the queue string is consumed
+    wk_nl = text.find(queue, "\n", 0)
+    if wk_nl < 0:
+        wk_cur = queue
+        queue = ""
+    else:
+        wk_cur = str.slice(queue, 0, wk_nl)
+        queue = str.slice(queue, wk_nl + 1, len(queue))
+    return wk_cur
+
+
+def kind(path):
+    # stat file type: 8 regular, 4 directory, -1 on error
+    wk_r = stat(path, mem.ptr(statbuf))
+    if istype(wk_r, types.INT):
+        if wk_r == 0:
+            return mem.get_le(statbuf, 24, 4) / 4096
+    return 0 - 1
+
+
+lib("libc.so.6")
+extern("int stat(const char* path, struct stat* buf)")

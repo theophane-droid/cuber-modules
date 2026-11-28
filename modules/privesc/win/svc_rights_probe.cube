@@ -1,0 +1,59 @@
+# svc_rights_probe.cube -- probe OpenServiceW right-masks bit by bit
+# which service rights does the CURRENT token actually hold?
+# svc_rights_probe <service_name>
+# prints one line per bit : mask name, requested, granted / DENIED(gle)
+# authorized engagement corp.lab -- zero-fork (FFI advapi32/kernel32)
+#
+# META name: svc_rights_probe
+# META desc: probe OpenServiceW right-masks bit by bit against the current token
+# META platform: windows
+# META pack: privesc
+# META arg: service_name "service whose rights are probed" default=CorpUpdateSvc
+
+lib("advapi32.dll")
+
+extern("SC_HANDLE WINAPI OpenSCManagerW(void* lpDatabaseName, void* lpDisplayName, DWORD dwDesiredAccess)")
+extern("SC_HANDLE WINAPI OpenServiceW(SC_HANDLE hSCManager, LPCWSTR lpServiceName, DWORD dwDesiredAccess)")
+extern("BOOL WINAPI CloseServiceHandle(SC_HANDLE hSCHandle)")
+
+# service access rights (winuser.h / winsvc.h)
+SERVICE_QUERY_CONFIG = 0x0001
+SERVICE_QUERY_STATUS = 0x0004
+SERVICE_ENUMERATE_DEPENDENTS = 0x0008
+SERVICE_START = 0x0010
+SERVICE_STOP = 0x0020
+SERVICE_PAUSE_CONTINUE = 0x0040
+SERVICE_INTERROGATE = 0x0080
+
+def sr_try(hscm, name, mask, label):
+    sr_h = OpenServiceW(hscm, name, mask)
+    # INVALID_HANDLE_VALUE/NULL == 0 on failure
+    if sr_h == -1:
+        sr_h = 0
+    if sr_h == 0:
+        print("  " + label + " \t-> DENIED (gle " + str(ffi.last_err()) + ")")
+    else:
+        print("  " + label + " \t-> GRANTED")
+        CloseServiceHandle(sr_h)
+    return 0
+
+def main():
+    config.set("POLY", "FFI ", 1)
+    sr_svc = "CorpUpdateSvc"
+    if args.count() >= 1:
+        sr_svc = args.get(0)
+    print("svc_rights_probe - service rights probe for the current token")
+    print("service :", sr_svc)
+    sr_hscm = OpenSCManagerW(0, 0, 0x0001)
+    if sr_hscm == 0:
+        print("OpenSCManagerW failed gle", ffi.last_err())
+        return 1
+    sr_try(sr_hscm, sr_svc, SERVICE_QUERY_CONFIG, "QUERY_CONFIG")
+    sr_try(sr_hscm, sr_svc, SERVICE_QUERY_STATUS, "QUERY_STATUS")
+    sr_try(sr_hscm, sr_svc, SERVICE_ENUMERATE_DEPENDENTS, "ENUM_DEPEND")
+    sr_try(sr_hscm, sr_svc, SERVICE_START, "START")
+    sr_try(sr_hscm, sr_svc, SERVICE_STOP, "STOP")
+    sr_try(sr_hscm, sr_svc, SERVICE_PAUSE_CONTINUE, "PAUSE")
+    sr_try(sr_hscm, sr_svc, SERVICE_INTERROGATE, "INTERROGATE")
+    CloseServiceHandle(sr_hscm)
+    return 0

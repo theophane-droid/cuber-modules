@@ -1,0 +1,130 @@
+# lin_suid_find.cube - recursive SUID/SGID + file-capabilities hunt, zero fork.
+# Completes cred.lin_cred_scan (which finds sudoers rules): SUID binaries and
+# files carrying security.capability are the OTHER half of the Linux privesc
+# surface - gtfobins-style reuse or misconfigured custom binaries.
+#
+# Walks the requested trees (defaults: /usr /bin /sbin /opt /home /var/www)
+# with opendir/readdir_r/stat FFI and prints, for every finding:
+#   [SUID] / [SGID] / [CAP]  path  (mode + owner when relevant)
+# plus one ___JSON___ line per finding. Symlinks are not followed.
+#
+# Usage:
+#   cube> runbc privesc.lin_suid_find                     # defaults
+#   cube> runbc privesc.lin_suid_find /usr /opt /srv
+#
+# META name: lin_suid_find
+# META desc: hunt SUID/SGID binaries and file capabilities (linux privesc)
+# META platform: linux
+# META pack: privesc
+
+#import types
+#import walk
+#import str
+
+lib("libc.so.6")
+extern("DIR* opendir(const char* name)")
+extern("int readdir_r(DIR* dirp, struct dirent* entry, struct dirent** result)")
+extern("int closedir(DIR* dirp)")
+extern("int getxattr(const char* path, const char* name, void* value, unsigned long size)")
+
+ls_sbh = 0        # struct stat
+ls_dh = 0         # struct dirent
+ls_dslot = 0      # dirent** result slot
+ls_capb = 0       # capabilities xattr scratch
+ls_seen = 0
+
+def _ls_check_file(p, nm):
+    r = stat(p, mem.ptr(ls_sbh))
+    if istype(r, types.INT):
+        if r != 0:
+            return 0
+    else:
+        return 0
+    mode = mem.get_le(ls_sbh, 24, 4)
+    uid = mem.get_le(ls_sbh, 28, 4)
+    kind = mode / 4096
+    if kind != 8:
+        return 0
+    ls_seen = ls_seen + 1
+    printed = 0
+    bit11 = mode / 2048 - 2 * ((mode / 2048) / 2)
+    bit10 = mode / 1024 - 2 * ((mode / 1024) / 2)
+    if bit11 == 1:
+        print("[SUID] " + p + "  (mode " + str(mode) + " uid=" + str(uid) + ")")
+        print("___JSON___{\"type\":\"suid\",\"path\":\"" + p + "\",\"uid\":" + str(uid) + "}")
+        printed = 1
+    if bit10 == 1:
+        print("[SGID] " + p + "  (mode " + str(mode) + ")")
+        print("___JSON___{\"type\":\"sgid\",\"path\":\"" + p + "\"}")
+        printed = 1
+    # security.capability present ?
+    n = getxattr(p, "security.capability", mem.ptr(ls_capb), 64)
+    if istype(n, types.INT):
+        if n > 0:
+            print("[CAP ] " + p + "  (capabilities xattr, " + str(n) + "B)")
+            print("___JSON___{\"type\":\"cap\",\"path\":\"" + p + "\",\"len\":" + str(n) + "}")
+            printed = 1
+    return printed
+
+def _ls_scan_dir(p):
+    dirp = opendir(p)
+    if dirp == 0:
+        return 0
+    while 1:
+        mem.set_le(ls_dslot, 0, 8, 0)
+        r = readdir_r(dirp, mem.ptr(ls_dh), mem.ptr(ls_dslot))
+        if r != 0:
+            break
+        if mem.get_le(ls_dslot, 0, 8) == 0:
+            break
+        dtp = mem.get_le(ls_dh, 18, 1)
+        nm = enc.cstrz_to_str(mem.read(ls_dh, 19, 256))
+        skip = 0
+        if nm == ".":
+            skip = 1
+        if nm == "..":
+            skip = 1
+        if skip == 0:
+            full = p + "/" + nm
+            if dtp == 4:
+                walk.push(full)
+            else:
+                if dtp == 8:
+                    _ls_check_file(full, nm)
+                else:
+                    if dtp == 0:
+                        if walk.kind(full) == 8:
+                            _ls_check_file(full, nm)
+                        else:
+                            if walk.kind(full) == 4:
+                                walk.push(full)
+    closedir(dirp)
+    return 0
+
+def main():
+    config.set("POLY", "FFI", 1)
+    ls_sbh = mem.new(256)
+    ls_dh = mem.new(1024)
+    ls_dslot = mem.new(8)
+    ls_capb = mem.new(64)
+    if args.count() < 1:
+        walk.push("/usr")
+        walk.push("/bin")
+        walk.push("/sbin")
+        walk.push("/opt")
+    else:
+        i = 0
+        while i < args.count():
+            walk.push(args.get(i))
+            i = i + 1
+    print("[suid] scanning...")
+    walk.init()
+    while 1:
+        cur = walk.pop()
+        if cur == "":
+            break
+        _ls_scan_dir(cur)
+    print("[suid] files stat'ed: " + str(ls_seen))
+    return 0
+
+main()

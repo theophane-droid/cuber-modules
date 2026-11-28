@@ -1,0 +1,396 @@
+# win_cred_files_scan.cube - credential hunting on the local filesystem,
+# ZERO FORK: pure FFI (FindFirstFileW walk + CreateFileW/ReadFile scanning),
+# no `dir`/`findstr`/child process, no powershell.
+#
+# Usage (cuber console):
+#   cube> runbc ./win_cred_files_scan.cube
+#   cube> runbc ./win_cred_files_scan.cube -- C:\Users C:\inetpub
+# Standalone:
+#   cuber.exe win_cred_files_scan.bc [dir1 dir2 ...]
+#
+# Without arguments it scans: C:\Users, C:\ProgramData, C:\Windows\Temp
+# With arguments: only the given directories.
+#
+# Behavior: recursive walk (iterative flat queue, no daemon), skips
+# junctions/symlinks (REPARSE), skips binaries/fonts/archives by extension,
+# skips files > 2 MB. For every readable file it greps a case-sensitive
+# pattern list (password=/pass=/pwd=/pass:...(and common case variants),
+# connectionString, autologon, api_key, secret=, token= ...).
+# Prints ONLY: file path + the matched line, truncated (~120 chars), first
+# match per file. Counts at the end.
+#
+# Requires 64-bit cuber + POLY FFI + fs-less: everything by FFI.
+#
+# META name: win_cred_files_scan
+# META desc: zero-fork grep of the local filesystem for password/secret patterns
+# META platform: windows
+# META pack: cred
+# META arg: dir "root directory to scan (repeatable; default C:\Users C:\ProgramData C:\Windows\Temp)"
+
+lib("kernel32.dll")
+extern("HANDLE WINAPI FindFirstFileW(LPCWSTR lpFileName, void* lpFindFileData)")
+extern("BOOL WINAPI FindNextFileW(HANDLE hFindFile, void* lpFindFileData)")
+extern("HANDLE WINAPI CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, void* lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)")
+extern("BOOL WINAPI ReadFile(HANDLE hFile, void* lpBuffer, DWORD nNumberOfBytesToRead, LPDWORD lpNumberOfBytesRead, void* lpOverlapped)")
+extern("BOOL WINAPI GetFileSizeEx(HANDLE hFile, void* lpFileSize)")
+extern("BOOL WINAPI CloseHandle(HANDLE hObject)")
+
+# ---- constants ---------------------------------------------------------
+GENERIC_READ = 0x80000000
+FILE_SHARE_ALL = 0x00000007
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_NORMAL = 0x00000080
+INVALID_HANDLE = -1
+INVALID_ATTRS = 4294967295
+FILE_ATTRIBUTE_DIRECTORY = 16
+FILE_ATTRIBUTE_REPARSE = 1024          # 0x400: junctions & symlinks
+MAX_FILE = 2097152                     # 2 MiB
+CHUNK = 262144                         # 256 KiB read granularity
+MAX_DEPTH = 12
+MAX_DIRS = 3000
+MAX_FILES = 8000
+MAX_PRINT = 60
+
+# "\n"-separated grep patterns (case-sensitive; common variants are listed
+# explicitly - V1 has no regex on Windows builds, BYTES is ASCII-level)
+PATTERNS = "password=\nPassword=\nPASSWORD=\npasswd=\npwd=\nPwd=\nPWD=\npass=\nPass=\nPASS=\nsecret=\nSecret=\npassword:\npwd:\npass:\nconnectionstring\nConnectionString\nconnectionString\nconnection string\nautologon\nAutoAdminLogon\nDefaultPassword\ndefaultpassword\ndomain_password\napi_key\napikey\napi-key\ntoken=\nbearer \ntoken:\ncred=\ncredential=\nsavepassword\nSavePassword\nremember_password\nunattend\nclearpassword\nMSPASS\nQRWKPassword"
+
+# "\n"-separated extensions we refuse to scan (binary blobs waste time)
+SKIP_EXTS = ".exe\n.dll\n.sys\n.com\n.scr\n.ocx\n.cpl\n.drv\n.mui\n.bin\n.ttf\n.otf\n.eot\n.woff\n.woff2\n.ico\n.png\n.jpg\n.jpeg\n.gif\n.bmp\n.zip\n.7z\n.rar\n.cab\n.msi\n.msp\n.wim\n.iso\n.chm\n.cat\n.fon\n.pak\n.jar\n.so\n.a\n.o\n.pyc\n.pyd\n.dll_"
+
+# ---- globals (V1) ------------------------------------------------------
+cf_queue = ""          # "\n"-joined pending dirs (flat walk, no recursion)
+cf_dirs = 0
+cf_files = 0
+cf_skipped_big = 0
+cf_skipped_ext = 0
+cf_denied = 0
+cf_matches = 0
+cf_prints = 0
+cf_gle = 0
+cf_skipped = 0        # files/dirs skipped by a host-call error (isolated)
+
+# SHARED handles, allocated ONCE in main() and reused for every file/dir.
+# The previous version leaked ~3 handles per file (256 KiB chunk + nRead +
+# size) and one 592-byte FFD per directory; with BCVM_MAX_MEM_HANDLES=256
+# the table filled mid-scan and mem.new raised "code 8 host call failed"
+# (seen live on SRV01) - and the leftovers poisoned every later job of the
+# same agent because the handle table persists between jobs.
+cf_ffd = 0             # WIN32_FIND_DATAW buffer
+cf_chunk = 0           # 256 KiB read buffer
+cf_readh = 0           # DWORD nRead out-param
+cf_szh = 0             # LARGE_INTEGER size out-param
+
+
+def cf_pop(s):
+    # newline-separated queue pop: sets cf_item / cf_rest; returns 1 when a
+    # non-empty item was popped
+    cf_item = ""
+    cf_rest = ""
+    if s == "":
+        return 0
+    cf_p_e = text.find(s, "\n", 0)
+    if cf_p_e < 0:
+        cf_item = s
+        cf_rest = ""
+    else:
+        cf_item = text.between(s, "", "\n")
+        cf_rest = text.replace(s, cf_item + "\n", "")
+    if cf_item == "":
+        return 0
+    return 1
+
+
+def cf_file_name(ffd):
+    # decode WIN32_FIND_DATAW.cFileName (offset 44, WCHAR[260])
+    return enc.utf16lez_to_str(mem.read(ffd, 44, 520), 0, 260)
+
+
+def cf_entry_attrs(ffd):
+    return mem.get_le(ffd, 0, 4)
+
+
+def cf_entry_size(ffd):
+    cf_e_hi = mem.get_le(ffd, 28, 4)
+    cf_e_lo = mem.get_le(ffd, 32, 4)
+    return cf_e_hi * 4294967296 + cf_e_lo
+
+
+def cf_depth(path):
+    # "\\" count - rough depth guard against junction loops
+    cf_d_r = path
+    cf_d_n = 0
+    while cf_d_r != "":
+        if text.find(cf_d_r, "\\", 0) < 0:
+            break
+        cf_d_r = text.replace(cf_d_r, "\\", "")
+        cf_d_n = cf_d_n + 1
+        if cf_d_n > 64:
+            break
+    return cf_d_n
+
+
+def cf_skip_name(name):
+    # 1 when the file extension is in the skip list
+    cf_s_rem = SKIP_EXTS
+    while cf_s_rem != "":
+        if cf_pop(cf_s_rem) == 0:
+            break
+        cf_s_rem = cf_rest
+        if cf_item != "":
+            if text.endswith(name, cf_item) == 1:
+                return 1
+    return 0
+
+
+def cf_line_of(data, off):
+    # printable context line around a match offset, ~120 bytes
+    cf_l_s = off
+    cf_l_back = 0
+    while cf_l_back < 96:
+        if cf_l_s <= 0:
+            break
+        if bytes.get_le(data, cf_l_s - 1, 1) == 10:
+            break
+        cf_l_s = cf_l_s - 1
+        cf_l_back = cf_l_back + 1
+    cf_l_end = bytes.find_byte(data, 10, off)
+    if cf_l_end < 0:
+        cf_l_end = bytes.len(data)
+    if cf_l_end > cf_l_s + 160:
+        cf_l_end = cf_l_s + 160
+    if cf_l_end <= cf_l_s:
+        return "?"
+    cf_l_line = bytes.slice(data, cf_l_s, cf_l_end - cf_l_s)
+    if bytes.len(cf_l_line) > 120:
+        cf_l_line = bytes.slice(cf_l_line, 0, 120)
+    return enc.utf8_to_str(cf_l_line)
+
+
+def cf_scan_file(path):
+    # returns 1 when at least one pattern matched (prints the first only)
+    if cf_skip_name(path) == 1:
+        cf_skipped_ext = cf_skipped_ext + 1
+        return 0
+    cf_f_h = CreateFileW(path, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+    if cf_f_h == INVALID_HANDLE:
+        cf_gle = ffi.last_err()
+        if cf_gle == 5:
+            cf_denied = cf_denied + 1
+        return 0
+    # size guard (shared out-param handle: no per-file allocation)
+    mem.set_le(cf_szh, 0, 8, 0)
+    if GetFileSizeEx(cf_f_h, mem.ptr(cf_szh)) == 0:
+        CloseHandle(cf_f_h)
+        return 0
+    cf_f_size = mem.get_le(cf_szh, 0, 8)
+    if cf_f_size > MAX_FILE:
+        cf_skipped_big = cf_skipped_big + 1
+        CloseHandle(cf_f_h)
+        return 0
+
+    # shared 256 KiB chunk buffer (allocated once in main, reused per file)
+    cf_f_buf = cf_chunk
+    cf_f_read = cf_readh
+    cf_f_tail = bytes.new(0)
+    cf_f_hit = 0
+    while 1 != 2:
+        mem.set_le(cf_f_read, 0, 4, 0)
+        if ReadFile(cf_f_h, mem.ptr(cf_f_buf), CHUNK, mem.ptr(cf_f_read), 0) == 0:
+            cf_gle = ffi.last_err()
+            break
+        cf_f_n = mem.get_le(cf_f_read, 0, 4)
+        if cf_f_n <= 0:
+            break
+        cf_f_data = mem.read(cf_f_buf, 0, cf_f_n)
+        if bytes.len(cf_f_tail) > 0:
+            cf_f_data = bytes.concat(cf_f_tail, cf_f_data)
+        # carry: keep the tail for patterns split across chunk borders
+        if cf_f_n == CHUNK:
+            cf_f_tail = bytes.slice(cf_f_data, bytes.len(cf_f_data) - 96, 96)
+        else:
+            cf_f_tail = bytes.new(0)
+
+        cf_f_hit = cf_scan_buffer(path, cf_f_data)
+        if cf_f_hit == 1:
+            break
+        if cf_f_n < CHUNK:
+            break
+    CloseHandle(cf_f_h)
+    return cf_f_hit
+
+
+def cf_file_guard(path):
+    # per-FILE isolation (same hygiene as the win_services_scan hotfix):
+    #  - calltry(cf_scan_file, ...): a host-call failure inside a file scan
+    #    prints "SKIPPED (error N)" and the scan CONTINUES
+    #  - scope_push/pop around the scan frees anything allocated for THIS
+    #    file, even on error; the pops are self-balancing because a raise
+    #    inside a raw wrapper can leave an inner scope level pushed
+    #    (NB: scope_push returns the new DEPTH, scope_pop the freed COUNT)
+    cf_fg_d0 = mem.scope_push()
+    cf_fg_r = calltry(cf_scan_file, path)
+    cf_fg_e = geterr()
+    cf_fg_n = mem.scope_push()
+    cf_fg_popn = cf_fg_n - cf_fg_d0 + 1
+    while cf_fg_popn > 0:
+        mem.scope_pop()
+        cf_fg_popn = cf_fg_popn - 1
+    if type(cf_fg_r) != 1:
+        cf_skipped = cf_skipped + 1
+        print("file ", path, " -> SKIPPED (error ", cf_fg_e, ")")
+    return 0
+
+
+def cf_scan_buffer(path, data):
+    # grep PATTERNS over one buffer; print only the first match
+    cf_b_rem = PATTERNS
+    while cf_b_rem != "":
+        if cf_pop(cf_b_rem) == 0:
+            break
+        cf_b_rem = cf_rest
+        cf_b_pb = enc.utf8_bytes(cf_item)
+        cf_b_off = bytes.find(data, cf_b_pb, 0)
+        if cf_b_off >= 0:
+            cf_matches = cf_matches + 1
+            if cf_prints < MAX_PRINT:
+                cf_prints = cf_prints + 1
+                print("[!] ", path)
+                print("     line: ", cf_line_of(data, cf_b_off))
+                if cf_prints == MAX_PRINT:
+                    print("    (print cap reached; further hits counted only)")
+            return 1
+    return 0
+
+
+def cf_walk_dir(path):
+    # enumerate one directory; push subdirs into the flat queue
+    cf_w_pat = path + "\\*"
+    cf_w_ffd = cf_ffd                  # shared FFD buffer (no per-dir leak)
+    cf_w_h = FindFirstFileW(cf_w_pat, mem.ptr(cf_w_ffd))
+    if cf_w_h == INVALID_HANDLE:
+        cf_gle = ffi.last_err()
+        return 0
+    while 1 != 2:
+        cf_w_name = cf_file_name(cf_w_ffd)
+        if cf_w_name == ".":
+            cf_w_name = ""
+        if cf_w_name == "..":
+            cf_w_name = ""
+        if cf_w_name != "":
+            if text.find(cf_w_name, "\n", 0) >= 0:
+                # would corrupt the queue separator - skip the entry
+                cf_w_name = ""
+        if cf_w_name != "":
+            cf_w_full = path + "\\" + cf_w_name
+            cf_w_attrs = cf_entry_attrs(cf_w_ffd)
+            # bit tests (V1 has no & operator): FILE_ATTRIBUTE_DIRECTORY /
+            # FILE_ATTRIBUTE_REPARSE_POINT
+            cf_w_q16 = int(cf_w_attrs / 16)
+            cf_w_isdir = cf_w_q16 - int(cf_w_q16 / 2) * 2
+            cf_w_q1024 = int(cf_w_attrs / 1024)
+            cf_w_isreparse = cf_w_q1024 - int(cf_w_q1024 / 2) * 2
+            if cf_w_isdir == 1:
+                if cf_w_isreparse == 1:
+                    # junction/symlink: skip, not a local walk
+                    cf_gle = 9991
+                else:
+                    if cf_dirs < MAX_DIRS:
+                        if cf_depth(cf_w_full) <= MAX_DEPTH:
+                            if cf_queue == "":
+                                cf_queue = cf_w_full
+                            else:
+                                cf_queue = cf_queue + "\n" + cf_w_full
+                        else:
+                            cf_gle = 9992
+            else:
+                cf_files = cf_files + 1
+                if cf_files <= MAX_FILES:
+                    cf_file_guard(cf_w_full)
+        if FindNextFileW(cf_w_h, mem.ptr(cf_w_ffd)) == 0:
+            break
+    CloseHandle(cf_w_h)
+    return 0
+
+
+def cf_dir_guard(path):
+    # per-DIRECTORY isolation: a host-call failure inside a walk prints
+    # "SKIPPED (error N)" and the scan CONTINUES with the queued dirs
+    cf_dg_d0 = mem.scope_push()
+    cf_dg_r = calltry(cf_walk_dir, path)
+    cf_dg_e = geterr()
+    cf_dg_n = mem.scope_push()
+    cf_dg_popn = cf_dg_n - cf_dg_d0 + 1
+    while cf_dg_popn > 0:
+        mem.scope_pop()
+        cf_dg_popn = cf_dg_popn - 1
+    if type(cf_dg_r) != 1:
+        cf_skipped = cf_skipped + 1
+        print("dir ", path, " -> SKIPPED (error ", cf_dg_e, ")")
+    return 0
+
+
+def main():
+    config.set("POLY", "FFI", 1)
+
+    if sys.platform() != "windows":
+        print("win_cred_files_scan: windows-only module (kernel32 FFI)")
+        return 1
+    if sys.ptr_size() != 8:
+        print("win_cred_files_scan: FFI requires a 64-bit cuber build")
+        return 1
+
+    print("== win_cred_files_scan (zero fork) ==")
+
+    # flush leftover handles/scope depth from previously crashed jobs
+    # (the agent handle table persists BETWEEN jobs; pops at depth N free
+    # the non-persistent handles of that level, down to depth 0)
+    cf_fh_d = mem.scope_push()
+    while cf_fh_d > 1:
+        mem.scope_pop()
+        cf_fh_d = cf_fh_d - 1
+    mem.scope_pop()
+
+    # shared reusable buffers (4 handles for the WHOLE scan)
+    cf_ffd = mem.new(592)
+    cf_chunk = mem.new(CHUNK)
+    cf_readh = mem.new(4)
+    cf_szh = mem.new(8)
+
+    if args.count() > 0:
+        cf_queue = ""
+        cf_q_i = 0
+        while cf_q_i < args.count():
+            if cf_queue == "":
+                cf_queue = args.get(cf_q_i)
+            else:
+                cf_queue = cf_queue + "\n" + args.get(cf_q_i)
+            cf_q_i = cf_q_i + 1
+        print("roots (args): ", cf_queue)
+    else:
+        cf_queue = "C:\\Users\nC:\\ProgramData\nC:\\Windows\\Temp"
+        print("roots (default): C:\\Users C:\\ProgramData C:\\Windows\\Temp")
+
+    while cf_queue != "":
+        if cf_dirs > MAX_DIRS:
+            print("(dir cap ", MAX_DIRS, " reached - stopping")
+            break
+        # pop the front directory
+        if cf_pop(cf_queue) == 0:
+            break
+        cf_m_dir = cf_item
+        cf_queue = cf_rest
+        cf_dirs = cf_dirs + 1
+        cf_dir_guard(cf_m_dir)
+        if cf_prints >= MAX_PRINT:
+            if cf_files >= MAX_FILES:
+                break
+
+    print("== scanned dirs:", cf_dirs, " files:", cf_files,
+          " skipped(>2MB):", cf_skipped_big, " skipped(ext):", cf_skipped_ext,
+          " denied:", cf_denied, " errors:", cf_skipped)
+    print("== matches:", cf_matches)
+    return 0
+
+
+main()

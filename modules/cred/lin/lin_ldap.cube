@@ -1,0 +1,103 @@
+# lin_ldap.cube - LDAP directory queries from a linux agent, in pure FFI
+# (libldap resolved at runtime - no ldapsearch, no python-ldap, no
+# subprocess). The whole client lives in the shared ldap lib
+# (libs/lin/ldap.cube, linux twin of the wldap32 one).
+#
+# Output: one entry per block - readable "dn:" + "  attr: values" lines,
+# plus a ___JSON___ line per entry (dn + attrs).
+#
+# Usage:
+#   runbc cred.lin_ldap host=10.5.10.10 [port=389] [bind=] [pass=]
+#         [base=] [filter=(objectClass=*)] [limit=100]
+#     empty bind -> anonymous; empty base -> auto rootDSE
+#     (defaultNamingContext); limit caps the entries printed.
+#     bind: simple bind - AD wants a UPN (bwayne@corp.lab) or a full DN,
+#     NOT "DOMAIN\\user" (that form is refused with 49).
+#
+# Purple use: sampling stolen credentials against the directory from an
+# owned linux host generates NO child process for the EDR to see.
+#
+# META name: lin_ldap
+# META desc: LDAP queries via runtime-resolved libldap (LDIF + JSON output), zero fork
+# META platform: linux
+# META pack: cred
+# META arg: host "LDAP server (DC for an AD)" required
+# META arg: port "LDAP port" default=389
+# META arg: bind "bind DN (empty = anonymous bind)" default=""
+# META arg: pass "bind password" secret
+# META arg: base "base DN (empty = auto rootDSE)" default=""
+# META arg: filter "LDAP filter" default=(objectClass=*)
+# META arg: limit "max entries printed" default=100
+
+#import types
+#import json
+#import argv
+#import ldap
+
+def main():
+    config.set("POLY", "FFI", 1)
+    if sys.platform() != "linux":
+        print("[lin_ldap] linux-only module (libldap)")
+        return 1
+    ld_host = argv.get("host")
+    if ld_host == "":
+        print("usage: runbc cred.lin_ldap host=<dc> [bind=] [pass=] [base=] [filter=] [limit=100]")
+        return 1
+    ld_port = argv.get_def("port", "389")
+    ld_base = argv.get("base")
+    ld_filt = argv.get_def("filter", "(objectClass=*)")
+    ld_limit = argv.int_def("limit", 100)
+    if ld_limit <= 0:
+        ld_limit = 100
+
+    if ldap.probe() != 0:
+        print("[lin_ldap] no loadable libldap on this host (sonames tried: libldap.so, -2.5, -2.4, .so.2)")
+        return 1
+    if ldap.connect(ld_host, ld_port) != 0:
+        return 1
+    if ldap.bind(argv.get("bind"), argv.get("pass")) != 0:
+        ldap.unbind()
+        return 1
+    if ld_base == "":
+        if ldap.basedn() != 0:
+            print("[lin_ldap] rootDSE unavailable: searching with an EMPTY base DN (limited bind)")
+        ld_base = ldap.base
+
+    ld_res = ldap.search(ld_base, ld_filt, 2)
+    if ld_res == 0:
+        ldap.unbind()
+        return 1
+    ld_cnt = ldap.count(ld_res)
+    print("[lin_ldap] ", ld_cnt, " entries (printing at most ", ld_limit, ")")
+
+    ld_ent = ldap.first(ld_res)
+    ld_n = 0
+    while ld_ent != 0:
+        if ld_n >= ld_limit:
+            break
+        ld_dn = ldap.dn(ld_ent)
+        print("dn: " + ld_dn)
+        ld_js = "___JSON___ {\"dn\":\"" + json.escape(ld_dn) + "\",\"attrs\":{"
+        ld_first = 1
+        ld_attr = ldap.first_attr(ld_ent)
+        while ld_attr != "":
+            ld_vals = ldap.values(ld_ent, ld_attr, " | ")
+            if ld_vals != "":
+                print("  " + ld_attr + ": " + ld_vals)
+                if ld_first == 0:
+                    ld_js = ld_js + ","
+                ld_js = ld_js + "\"" + json.escape(ld_attr) + "\":\"" + json.escape(ld_vals) + "\""
+                ld_first = 0
+            ld_attr = ldap.next_attr(ld_ent)
+        ldap.free_ber()
+        ld_js = ld_js + "}}"
+        print(ld_js)
+        ld_n = ld_n + 1
+        ld_ent = ldap.next(ld_ent)
+
+    ldap.free_msg(ld_res)
+    ldap.unbind()
+    print("=== lin_ldap: DONE (", ld_n, " entries) ===")
+    return 0
+
+main()

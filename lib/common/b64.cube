@@ -1,0 +1,116 @@
+# b64 - base64 codec (RFC 4648) in pure CUBE (namespace: b64).
+#
+# The VM has no base64 hostcall: pushes over ssh (ssh_write_exec), staged
+# payloads and exfil all need the 64-char table arithmetic. The encoder
+# comes from lat/ssh_write_exec; decode is its mirror for the download
+# paths.
+#
+#   b64.encode(bytes) -> str   (padded, standard alphabet +/=)
+#   b64.decode(str)   -> bytes (padding tolerated, chars outside the
+#                       alphabet ignored)
+#
+# Locals are flat globals V1: every function prefixes its locals
+# (be_/bd_) and never reuses an owned name as a parameter.
+
+#import types
+
+TBL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+TBLB = ""
+
+
+def _tbl_bytes():
+    # the table as bytes, built once. Careful with the V1 traps: a
+    # `TBLB == ""` test would type-error on the SECOND call (TBLB is
+    # BYTES by then, and bytes == string raises), and comparing the
+    # istype() BOOL with == 1 also raises - use it as the condition.
+    if istype(TBLB, types.BYTES):
+        return TBLB
+    TBLB = enc.utf8_bytes(TBL)
+    return TBLB
+
+
+def _char(idx):
+    # 64-char table -> 1 char (utf8 1-byte slice)
+    return enc.utf8_to_str(bytes.slice(_tbl_bytes(), idx, 1))
+
+
+def _val(c):
+    # one base64 char -> 6-bit value, -1 when not in the table (ASCII)
+    if c == "=":
+        return -1
+    return bytes.find(_tbl_bytes(), enc.utf8_bytes(c), 0)
+
+
+def encode(b):
+    # bytes -> base64 string (RFC 4648, padding '=')
+    be_n = bytes.len(b)
+    be_out = ""
+    be_i = 0
+    while be_i < be_n:
+        # group of 3 bytes -> 24 bits -> 4 six-bit indices
+        be_v = b[be_i] * 65536
+        be_left = be_n - be_i
+        if be_left >= 3:
+            be_v = be_v + b[be_i + 1] * 256
+            be_v = be_v + b[be_i + 2]
+            be_c0 = be_v / 262144
+            be_v = be_v - be_c0 * 262144
+            be_c1 = be_v / 4096
+            be_v = be_v - be_c1 * 4096
+            be_c2 = be_v / 64
+            be_c3 = be_v - be_c2 * 64
+            be_out = be_out + _char(be_c0) + _char(be_c1) + _char(be_c2) + _char(be_c3)
+        else:
+            if be_left == 2:
+                be_v = be_v + b[be_i + 1] * 256
+                be_c0 = be_v / 262144
+                be_v = be_v - be_c0 * 262144
+                be_c1 = be_v / 4096
+                be_v = be_v - be_c1 * 4096
+                be_c2 = be_v / 64
+                be_out = be_out + _char(be_c0) + _char(be_c1) + _char(be_c2) + "="
+            else:
+                be_c0 = be_v / 262144
+                be_v = be_v - be_c0 * 262144
+                be_c1 = be_v / 4096
+                be_v = be_v - be_c1 * 4096
+                be_out = be_out + _char(be_c0) + _char(be_c1) + "=="
+        be_i = be_i + 3
+    return be_out
+
+
+def decode(s):
+    # base64 string -> bytes; 4 six-bit units -> 3 bytes, tail 2 -> 1,
+    # tail 3 -> 2 (unpadded input tolerated)
+    bd_sb = enc.utf8_bytes(s)
+    bd_n = bytes.len(bd_sb)
+    bd_out = bytes.new(0)
+    bd_acc = 0
+    bd_cnt = 0
+    bd_i = 0
+    while bd_i < bd_n:
+        bd_c = enc.utf8_to_str(bytes.slice(bd_sb, bd_i, 1))
+        if bd_c == "=":
+            bd_i = bd_n
+        else:
+            bd_v = _val(bd_c)
+            if bd_v >= 0:
+                bd_acc = bd_acc * 64 + bd_v
+                bd_cnt = bd_cnt + 1
+                if bd_cnt == 4:
+                    bd_out = bytes.append_le(bd_out, 1, bd_acc / 65536)
+                    bd_out = bytes.append_le(bd_out, 1, (bd_acc / 256) - (bd_acc / 65536) * 256)
+                    bd_out = bytes.append_le(bd_out, 1, bd_acc - (bd_acc / 256) * 256)
+                    bd_acc = 0
+                    bd_cnt = 0
+        bd_i = bd_i + 1
+    if bd_cnt == 3:
+        # 18 bits loaded, top 16 are data: drop the 2 padding bits
+        bd_acc = bd_acc / 4
+        bd_w0 = bd_acc / 256
+        bd_out = bytes.append_le(bd_out, 1, bd_w0)
+        bd_out = bytes.append_le(bd_out, 1, bd_acc - bd_w0 * 256)
+    if bd_cnt == 2:
+        # 12 bits loaded, top 8 are data: drop the 4 padding bits
+        bd_out = bytes.append_le(bd_out, 1, bd_acc / 16)
+    return bd_out

@@ -1,0 +1,12 @@
+# json - JSON string escaping (namespace: json).
+#
+#   json.escape(s) -> backslash, double quote, tab, CR and LF escaped:
+#                     always a valid JSON string body.
+
+def escape(s):
+    r = text.replace(s, "\\", "\\\\")
+    r = text.replace(r, "\"", "\\\"")
+    r = text.replace(r, "\t", "\\t")
+    r = text.replace(r, "\r", "\\r")
+    r = text.replace(r, "\n", "\\n")
+    return r

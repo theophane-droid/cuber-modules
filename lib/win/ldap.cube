@@ -1,0 +1,295 @@
+# ldap - LDAP client over wldap32, windows (namespace: ldap).
+#
+# Extracted from cred/win_ad_ldap: connection + options, bind with the
+# explicit anonymous/empty-password semantics, subtree searches with up
+# to 4 attributes, value reads through the native lib, rootDSE base-DN
+# discovery, and the error table. The linux twin (lin/ldap.cube) rides
+# libldap with the same call shape.
+#
+#   ldap.connect(host)                        0 ok (options set)
+#   ldap.bind(dn, pass)                       0 ok / LDAP error code
+#       dn="" + pass="" -> ANONYMOUS (NULL, NULL)
+#       dn without pass -> REFUSED (49): the AD silently degrades a DN
+#       + empty-password bind to a non-authenticated session
+#   ldap.search(base, filt, a1, a2, a3, a4, scope) -> res handle,
+#       0 when empty, -rc on error (prints the error)
+#   ldap.count(res) ldap.first(res) ldap.next(ent) ldap.free_msg(res)
+#   ldap.attr(ent, name, sep)                 1 when the attr has values;
+#       sets ldap.joined ("v1 | v2") and ldap.quoted ("\"v1\",\"v2\"")
+#   ldap.dn(ent)                              the entry DN
+#   ldap.basedn()                             0 ok; sets ldap.base
+#       (rootDSE defaultNamingContext)
+#   ldap.unbind() ldap.err(code)
+#   ldap.SCOPE_BASE/ONE/SUB                   scope constants
+#
+# Locals are flat globals V1: each function prefixes its locals
+# (co_/bi_/se_/at_/gv_/bs_/er_); parameters never reuse owned names.
+
+#import types
+#import native
+#import json
+
+lib("wldap32.dll")
+extern("LDAP* ldap_initW(PWCHAR hostname, ULONG portnumber)")
+extern("ULONG ldap_set_optionW(LDAP* ld, int option, void* optionvalue)")
+extern("ULONG ldap_simple_bind_sW(LDAP* ld, PWCHAR dn, PWCHAR passwd)")
+extern("ULONG ldap_search_sW(LDAP* ld, PWCHAR base, int scope, PWCHAR filter, PWCHAR* attrs, int attrsonly, LDAPMessage** res)")
+extern("int ldap_count_entries(LDAP* ld, LDAPMessage* res)")
+extern("LDAPMessage* ldap_first_entry(LDAP* ld, LDAPMessage* res)")
+extern("LDAPMessage* ldap_next_entry(LDAP* ld, LDAPMessage* entry)")
+extern("PWCHAR* ldap_get_valuesW(LDAP* ld, LDAPMessage* entry, PWCHAR attr)")
+extern("ULONG ldap_count_valuesW(PWCHAR* vals)")
+extern("ULONG ldap_value_freeW(PWCHAR* vals)")
+extern("ULONG ldap_msgfree(LDAPMessage* res)")
+extern("ULONG ldap_unbind_s(LDAP* ld)")
+extern("PWCHAR ldap_get_dnW(LDAP* ld, LDAPMessage* entry)")
+extern("ULONG ldap_memfreeW(PWCHAR ptr)")
+
+PORT = 389
+SCOPE_BASE = 0
+SCOPE_ONE = 1
+SCOPE_SUB = 2
+OPT_PROTOCOL_VERSION = 3
+OPT_TIMELIMIT = 4
+OPT_SIZELIMIT = 5
+
+ld = 0          # connection handle (0 = none)
+base = ""       # base DN (set by basedn())
+joined = ""     # last attr(): readable value list
+quoted = ""     # last attr(): JSON value list
+
+
+def connect(host):
+    # ldap_initW + proto3/timelimit60/sizelimit100; 0 ok
+    co_h = native.w(host)
+    co_ld = ldap_initW(co_h, PORT)
+    if istype(co_ld, types.INT):
+        if co_ld != 0:
+            ld = co_ld
+            print("[ldap] ldap_initW OK: ld=", co_ld, " host=", host, " port=", PORT)
+        else:
+            print("[ldap] ldap_initW returned NULL (host/resolve failed)")
+            return 1
+    else:
+        print("[ldap] FFI fault ldap_initW ffi_last_err=", ffi.last_err())
+        return 1
+    co_ov = mem.new(4)
+    mem.set_le(co_ov, 0, 4, 3)
+    co_r1 = ldap_set_optionW(ld, OPT_PROTOCOL_VERSION, mem.ptr(co_ov))
+    mem.set_le(co_ov, 0, 4, 60)
+    co_r2 = ldap_set_optionW(ld, OPT_TIMELIMIT, mem.ptr(co_ov))
+    mem.set_le(co_ov, 0, 4, 100)
+    co_r3 = ldap_set_optionW(ld, OPT_SIZELIMIT, mem.ptr(co_ov))
+    print("[ldap] options: proto3 rc=", co_r1, " timelimit rc=", co_r2, " sizelimit rc=", co_r3, " (0=OK)")
+    return 0
+
+
+def bind(user, pw):
+    # anonymous when user is empty; simple otherwise; see header for the
+    # empty-password refusal. Returns 0 ok / LDAP error code.
+    if user == "":
+        print("[ldap] bind: ANONYMOUS (NULL, NULL) attempted")
+        bi_rc = ldap_simple_bind_sW(ld, 0, 0)
+        if istype(bi_rc, types.INT):
+            if bi_rc == 0:
+                print("[ldap] bind ANONYMOUS: OK (the AD allows the null bind)")
+                return 0
+        else:
+            bi_rc = 6
+        print("[ldap] bind ANONYMOUS: FAIL err=", bi_rc, " (", err(bi_rc), ")")
+        print("[ldap] -> retry with creds (bind= pass=) or check network access")
+        return bi_rc
+    if pw == "":
+        # a simple bind with DN + EMPTY password is not an anonymous bind:
+        # the AD silently degrades it to a NON-AUTHENTICATED session
+        # (client-side rc=0, every subtree search then returns err=1)
+        print("[ldap] bind SIMPLE '", user, "': REFUSED - pass= missing")
+        print("[ldap]     DN without password = session degraded to ANONYMOUS by the AD (searches err=1)")
+        print("[ldap]     -> provide pass= with bind= (empty bind= for a deliberate anonymous bind)")
+        return 49
+    bi_rc = ldap_simple_bind_sW(ld, native.w(user), native.w(pw))
+    if istype(bi_rc, types.INT):
+        if bi_rc == 0:
+            print("[ldap] bind SIMPLE '", user, "': OK")
+            return 0
+    else:
+        bi_rc = 6
+    print("[ldap] bind SIMPLE '", user, "': FAIL err=", bi_rc, " (", err(bi_rc), ")")
+    return bi_rc
+
+
+def search(base_dn, filt, a1, a2, a3, a4, scope):
+    # one search; res handle, 0 when the server returned none, -rc/ -6
+    se_base = native.w(base_dn)
+    se_filt = native.w(filt)
+    se_tbl = mem.new(8 * 5)
+    mem.set_le(se_tbl, 0, 8, native.w(a1))
+    se_p2 = 0
+    if a2 != "":
+        se_p2 = native.w(a2)
+    mem.set_le(se_tbl, 8, 8, se_p2)
+    se_p3 = 0
+    if a3 != "":
+        se_p3 = native.w(a3)
+    mem.set_le(se_tbl, 16, 8, se_p3)
+    se_p4 = 0
+    if a4 != "":
+        se_p4 = native.w(a4)
+    mem.set_le(se_tbl, 24, 8, se_p4)
+    mem.set_le(se_tbl, 32, 8, 0)
+    se_res = mem.new(8)
+    mem.set_le(se_res, 0, 8, 0)
+    se_rc = ldap_search_sW(ld, se_base, scope, se_filt, mem.ptr(se_tbl), 0, mem.ptr(se_res))
+    if istype(se_rc, types.INT):
+        if se_rc == 0:
+            se_hres = mem.get_le(se_res, 0, 8)
+            if se_hres == 0:
+                print("[ldap] search returned res=NULL")
+                return 0
+            return se_hres
+        print("[ldap] search FAIL (", base_dn, ") err=", se_rc, " (", err(se_rc), ") - next query")
+        return 0 - se_rc
+    print("[ldap] FFI fault ldap_search_sW ffi_last_err=", ffi.last_err())
+    return 0 - 6
+
+
+def count(res):
+    # entry count (0 on FFI fault)
+    at_n = ldap_count_entries(ld, res)
+    if istype(at_n, types.INT):
+        return at_n
+    print("[ldap] FFI fault ldap_count_entries")
+    return 0
+
+
+def first(res):
+    # first entry handle of a search result (0 when none)
+    return ldap_first_entry(ld, res)
+
+
+def next(ent):
+    # next entry handle (0 when done)
+    return ldap_next_entry(ld, ent)
+
+
+def free_msg(res):
+    # free a search result
+    return ldap_msgfree(res)
+
+
+def unbind():
+    # close the connection; 0 ok
+    return ldap_unbind_s(ld)
+
+
+def attr(ent, name, sep):
+    # ALL the values of an attr: joined = "v1 | v2" (readable),
+    # quoted = "\"v1\",\"v2\"" (for a JSON list); 1 when at least one value
+    joined = ""
+    quoted = ""
+    at_vals = ldap_get_valuesW(ld, ent, native.w(name))
+    if istype(at_vals, types.INT):
+        if at_vals == 0:
+            return 0
+        at_n = ldap_count_valuesW(at_vals)
+        if istype(at_n, types.INT):
+            if at_n > 0:
+                at_outj = ""
+                at_outq = ""
+                at_i = 0
+                while at_i < at_n:
+                    at_p = native.ptr(at_vals + at_i * 8)
+                    if at_p == 0:
+                        break
+                    at_v = native.wstr(at_p)
+                    if at_i == 0:
+                        at_outj = at_v
+                        at_outq = "\"" + json.escape(at_v) + "\""
+                    else:
+                        at_outj = at_outj + sep + at_v
+                        at_outq = at_outq + ",\"" + json.escape(at_v) + "\""
+                    at_i = at_i + 1
+                joined = at_outj
+                quoted = at_outq
+                ldap_value_freeW(at_vals)
+                if at_i > 0:
+                    return 1
+                return 0
+        else:
+            print("[ldap] FFI fault ldap_count_valuesW (values)")
+        ldap_value_freeW(at_vals)
+    else:
+        print("[ldap] FFI fault ldap_get_valuesW (attr ", name, ") ffi_last_err=", ffi.last_err())
+    return 0
+
+
+def dn(ent):
+    # the DN of an entry ("" on failure)
+    gv_p = ldap_get_dnW(ld, ent)
+    if istype(gv_p, types.INT):
+        if gv_p != 0:
+            gv_s = native.wstr(gv_p)
+            ldap_memfreeW(gv_p)
+            return gv_s
+    return ""
+
+
+def basedn():
+    # rootDSE (empty base, scope base) -> defaultNamingContext;
+    # 0 ok (sets base), else the LDAP error code
+    print("[ldap] base DN auto: rootDSE defaultNamingContext ...")
+    bs_rc = search("", "(objectClass=*)", "defaultNamingContext", "", "", "", SCOPE_BASE)
+    if bs_rc <= 0:
+        if bs_rc == 0:
+            print("[ldap] rootDSE FAIL: empty result")
+            return 1
+        return 0 - bs_rc
+    bs_ent = first(bs_rc)
+    if istype(bs_ent, types.INT):
+        if bs_ent != 0:
+            bs_dnc = ""
+            if attr(bs_ent, "defaultNamingContext", " | ") == 1:
+                bs_dnc = joined
+            base = bs_dnc
+            print("[ldap] defaultNamingContext = ", bs_dnc)
+            free_msg(bs_rc)
+            if bs_dnc != "":
+                return 0
+            print("[ldap] defaultNamingContext EMPTY (anonymous bind too restricted?)")
+            return 49
+    free_msg(bs_rc)
+    print("[ldap] rootDSE FAIL: no entry")
+    return 1
+
+
+def err(code):
+    # short text for the common LDAP error codes
+    if code == 0:
+        return "LDAP_SUCCESS"
+    if code == 1:
+        return "LDAP_OPERATIONS_ERROR"
+    if code == 3:
+        return "LDAP_TIMELIMIT_EXCEEDED (time limit reached)"
+    if code == 4:
+        return "LDAP_SIZELIMIT_EXCEEDED (more results than the limit)"
+    if code == 9:
+        return "LDAP_PARTIAL_RESULTS"
+    if code == 19:
+        return "LDAP_CONSTRAINT_VIOLATION"
+    if code == 32:
+        return "LDAP_NO_SUCH_OBJECT (base/object not found)"
+    if code == 49:
+        return "LDAP_INVALID_CREDENTIALS (bad user/password, or anonymous bind refused)"
+    if code == 51:
+        return "LDAP_BUSY"
+    if code == 52:
+        return "LDAP_UNAVAILABLE"
+    if code == 53:
+        return "LDAP_UNWILLING_TO_PERFORM"
+    if code == 81:
+        return "LDAP_SERVER_DOWN (connect failed / server closed)"
+    if code == 85:
+        return "LDAP_TIMEOUT / LDAP_LOCAL_ERROR"
+    if code == 91:
+        return "LDAP_CONNECT_ERROR"
+    return "LDAP error"

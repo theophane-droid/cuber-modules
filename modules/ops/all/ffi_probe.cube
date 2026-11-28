@@ -1,0 +1,36 @@
+# ffi_probe.cube -- import each lib step by step, print ffi.last_err on failure
+# diagnostic for link-child FFI failures (advapi32 import ok?)
+#
+# META name: ffi_probe
+# META desc: step-by-step FFI import and call diagnostic across common Windows libs
+# META platform: any
+# META pack: ops
+
+def fp_step(libname, symname):
+    fp_h = ffi.import_(libname, symname)
+    if fp_h <= 0:
+        print("[ffi_probe] IMPORT FAILED lib=" + libname + " sym=" + symname +
+              " ffi.last_err=" + str(ffi.last_err()))
+        return 0
+    print("[ffi_probe] OK lib=" + libname + " sym=" + symname + " handle=" + str(fp_h))
+    return 1
+
+def main():
+    config.set("POLY", "FFI ", 1)
+    print("ffi_probe - step-by-step FFI import diagnostic")
+    fp_step("kernel32.dll", "GetTickCount64")
+    fp_step("advapi32.dll", "OpenSCManagerW")
+    fp_step("advapi32.dll", "RegOpenKeyExW")
+    fp_step("mpr.dll", "WNetAddConnection2W")
+    fp_step("ws2_32.dll", "WSAStartup")
+    # calls (isolate import-vs-call layer)
+    fp_k = ffi.import_("kernel32.dll", "GetTickCount64")
+    print("[ffi_probe] CALL GetTickCount64 ->", str(ffi.call(fp_k)))
+    fp_a = ffi.import_("advapi32.dll", "OpenSCManagerW")
+    fp_s = ffi.call(fp_a, 0, 0, 1)
+    print("[ffi_probe] CALL OpenSCManagerW(0,0,1) ->", str(fp_s))
+    fp_r = ffi.import_("advapi32.dll", "RegOpenKeyExW")
+    fp_rh = mem.new(8)
+    fp_rs = ffi.call(fp_r, 2147483650, "SOFTWARE", 0, 1, mem.ptr(fp_rh))
+    print("[ffi_probe] CALL RegOpenKeyExW ->", str(fp_rs), " ffi.last_err=", str(ffi.last_err()))
+    return 0

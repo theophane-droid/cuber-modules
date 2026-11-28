@@ -1,0 +1,137 @@
+# authorized_keys.cube - SSH persistence: append a public key to a
+# ~/.ssh/authorized_keys, idempotent (the key is searched by its comment
+# first). Zero fork: fs.read + fs.write, no ssh binary, no shell.
+# The rollback companion removes the key by comment.
+#
+# Usage:
+#   cube> runbc persist.authorized_keys "key=ssh-ed25519 AAAAC3... ops@opbox"
+#   cube> runbc persist.authorized_keys key=... user=root
+#   cube> runbc persist.authorized_keys remove=yes "comment=ops@opbox"
+#
+# OPSEC: needs write access to the target user's home (root for /root).
+# The file is created 0600 when absent; an existing file keeps its modes.
+#
+# META name: authorized_keys
+# META desc: append/remove an SSH public key in authorized_keys (idempotent, zero fork)
+# META platform: linux
+# META pack: persist
+# META arg: key "the public key line (type base64 comment)" required
+# META arg: user "target user name (HOME parsed from /etc/passwd; default = agent's HOME)" default=""
+# META arg: remove "yes = remove the key line matching comment=" default=no choices=yes,no
+# META arg: comment "key comment to remove" default=
+
+#import types
+#import str
+#import argv
+#import json
+
+def _ak_home(user):
+    # home dir of `user` from /etc/passwd (field 6), agent HOME when ""
+    ak_b = fs.read("/etc/passwd")
+    ak_pos = 0
+    ak_total = bytes.len(ak_b)
+    ak_pref = user + ":"
+    while ak_pos < ak_total:
+        ak_n = bytes.find_byte(ak_b, 10, ak_pos)
+        if ak_n < 0:
+            ak_n = ak_total
+        if ak_n > ak_pos:
+            ak_line = enc.utf8_to_str(bytes.slice(ak_b, ak_pos, ak_n - ak_pos))
+            if text.startswith(ak_line, ak_pref):
+                ak_i = 0
+                ak_f = 0
+                while ak_f < 5:
+                    ak_i = text.find(ak_line, ":", ak_i) + 1
+                    ak_f = ak_f + 1
+                return text.replace(str.slice(ak_line, ak_i, len(ak_line)), ":", "")
+        ak_pos = ak_n + 1
+    return ""
+
+
+def _ak_self_home():
+    # HOME= out of /proc/self/environ (NUL-separated)
+    sh_b = fs.read("/proc/self/environ")
+    sh_pos = 0
+    sh_total = bytes.len(sh_b)
+    while sh_pos < sh_total:
+        sh_z = bytes.find_byte(sh_b, 0, sh_pos)
+        if sh_z < 0:
+            sh_z = sh_total
+        if sh_z > sh_pos:
+            sh_seg = enc.utf8_to_str(bytes.slice(sh_b, sh_pos, sh_z - sh_pos))
+            if text.startswith(sh_seg, "HOME="):
+                return text.replace(sh_seg, "HOME=", "")
+        sh_pos = sh_z + 1
+    return ""
+
+
+def _ak_write(path, data):
+    return fs.write(path, data)
+
+
+def main():
+    config.set("POLY", "FS", 1)
+    if sys.platform() != "linux":
+        print("[authorized_keys] linux-only module (~/.ssh)")
+        return 1
+    ak_user = argv.get("user")
+    ak_home = _ak_self_home()
+    if ak_user != "":
+        ak_home = _ak_home(ak_user)
+    if ak_home == "":
+        print("[authorized_keys] home dir not found (user= wrong?)")
+        return 1
+    ak_path = ak_home + "/.ssh/authorized_keys"
+    ak_old = fs.read(ak_path, 1)   # soft: absent file = empty bytes
+    if argv.get_def("remove", "no") == "yes":
+        ak_comment = argv.get("comment")
+        if ak_comment == "":
+            print("usage: remove=yes needs comment=<the key comment>")
+            return 1
+        ak_out = bytes.new(0)
+        ak_pos = 0
+        ak_total = bytes.len(ak_old)
+        ak_removed = 0
+        while ak_pos < ak_total:
+            ak_n = bytes.find_byte(ak_old, 10, ak_pos)
+            if ak_n < 0:
+                ak_n = ak_total
+            if ak_n > ak_pos:
+                ak_line = enc.utf8_to_str(bytes.slice(ak_old, ak_pos, ak_n - ak_pos))
+                if text.find(ak_line, ak_comment, 0) < 0:
+                    ak_out = bytes.append_le(ak_out, 1, 10)
+                    ak_out = bytes.concat(ak_out, enc.utf8_bytes(ak_line))
+                else:
+                    ak_removed = 1
+            ak_pos = ak_n + 1
+        if ak_removed == 0:
+            print("[authorized_keys] comment not found: " + ak_comment)
+            return 1
+        ak_w = fs.write(ak_path, ak_out)
+        print("[authorized_keys] removed " + ak_comment + " (" + str(ak_w) + " bytes rewritten)")
+        print("___JSON___{\"type\":\"persist_sshkey\",\"action\":\"remove\",\"path\":\"" + ak_path + "\",\"comment\":\"" + json.escape(ak_comment) + "\"}")
+        return 0
+    ak_key = argv.get("key")
+    if ak_key == "":
+        print("usage: runbc persist.authorized_keys key=<pubkey line> [user=root]")
+        return 1
+    if bytes.len(ak_old) > 0:
+        ak_s = enc.utf8_to_str(ak_old)
+        if text.find(ak_s, ak_key, 0) >= 0:
+            print("[authorized_keys] already present: " + ak_path)
+            print("___JSON___{\"type\":\"persist_sshkey\",\"action\":\"noop\",\"path\":\"" + ak_path + "\"}")
+            return 0
+    ak_data = enc.utf8_bytes(ak_key + "\n")
+    if bytes.len(ak_old) > 0:
+        ak_data = bytes.concat(ak_old, ak_data)
+    ak_w = calltry(_ak_write, ak_path, ak_data)
+    if istype(ak_w, types.INT):
+        if ak_w == bytes.len(ak_data):
+            print("[authorized_keys] key added: " + ak_path + " (" + str(ak_w) + " bytes)")
+            print("___JSON___{\"type\":\"persist_sshkey\",\"action\":\"set\",\"path\":\"" + ak_path + "\",\"key\":\"" + json.escape(str.slice(ak_key, 0, 40)) + "...\"}")
+            return 0
+    print("[authorized_keys] write failed (" + str(geterr()) + " " + sys.errstr(geterr()) + ") - check the .ssh dir and permissions")
+    return 1
+
+
+main()

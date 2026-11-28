@@ -1,0 +1,354 @@
+# triage.cube - list the Kerberos tickets of the CURRENT context (klist /
+# Rubeus triage style), zero fork, pure FFI on the LSA authentication package.
+#
+# Chain (no process spawned, nothing in a console history):
+#   GetUserNameExW(NameSamCompatible)      -> who the thread currently is
+#   LsaConnectUntrusted(&hLsa)             -> untrusted LSA handle
+#   LsaLookupAuthenticationPackage("Microsoft Kerberos") -> package id
+#   LsaCallAuthenticationPackage(KerbQueryTicketCacheMessage=14, LUID 0)
+#     KERB_QUERY_TKT_CACHE_RESPONSE:
+#       MessageType@0 u32, CountOfTickets@4 u32,
+#       Tickets@8: KERB_TICKET_CACHE_INFO[64 bytes each]:
+#         ServerName  UNICODE_STRING@0  (Length@0 u16, Buffer@8 ptr)
+#         RealmName   UNICODE_STRING@16
+#         StartTime   FILETIME@32, EndTime@40, RenewTime@48
+#         EncryptionType u32@56, TicketFlags u32@60
+#   LsaFreeReturnBuffer
+#
+# The queried LUID is 0 = the CURRENT thread logon session: combined with
+# tok.make_token / tok.steal_token (persistent thread impersonation) it shows
+# exactly the tickets the agent context can use, AFTER the system fetched
+# them on demand (SSPI/Kerberos requests TGT/TGS when a "no creds" lateral
+# module like lat.wmi_exec runs with the natural context).
+#
+# usage:   runbc tok.triage                       (no arguments)
+# output:  one block per ticket (server, realm, times, etype, flags) + JSON
+#
+# META name: triage
+# META desc: list Kerberos tickets of the current context (klist/Rubeus triage, via LSA FFI)
+# META platform: windows
+# META pack: tok
+
+#import types
+
+lib("secur32.dll")
+extern("int LsaConnectUntrusted(void** lsaHandle)")
+extern("int LsaLookupAuthenticationPackage(void* lsaHandle, void* authPack, unsigned long* authId)")
+extern("int LsaCallAuthenticationPackage(void* lsaHandle, unsigned long authPack, void* req, unsigned long reqLen, void** res, unsigned long* resLen, int* protStatus)")
+extern("int LsaFreeReturnBuffer(void* buf)")
+extern("int GetUserNameExW(int fmt, void* nameBuf, unsigned long* bufLen)")
+lib("advapi32.dll")
+extern("int OpenThreadToken(void* thread, unsigned long access, int openAsSelf, void** token)")
+extern("int OpenProcessToken(void* process, unsigned long access, void** token)")
+extern("int GetTokenInformation(void* token, unsigned long cls, void* buf, unsigned long len, unsigned long* retLen)")
+lib("kernel32.dll")
+extern("void RtlMoveMemory(void* dst, void* src, unsigned long n)")
+extern("int FileTimeToSystemTime(void* fileTime, void* systemTime)")
+extern("void* OpenProcess(unsigned long access, int inherit, unsigned long pid)")
+extern("unsigned long GetCurrentProcessId()")
+extern("int CloseHandle(void* h)")
+
+# ---- protocol constants
+KERB_QUERY_TKT_CACHE = 14
+NAME_SAM_COMPATIBLE = 2
+
+# ---- shared scratch handles (top level: real globals, whole-job lifetime)
+tg_buf16 = mem.new(16)        # generic 16-byte staging cell
+tg_out_h = mem.new(8)         # LsaConnectUntrusted out slot
+tg_out_id = mem.new(8)        # package id slot
+tg_out_res = mem.new(8)       # response pointer slot
+tg_out_len = mem.new(8)       # response length slot
+tg_out_st = mem.new(8)        # protocol status slot
+tg_req = mem.new(16)          # KERB_QUERY_TKT_CACHE_REQUEST
+tg_kbname = mem.new(16)        # LSA_STRING
+tg_kbname_buf = mem.new(64)   # "Microsoft Kerberos\0"
+tg_strbuf = mem.new(1024)     # staging for a wide or raw copy
+tg_ft = mem.new(8)            # FILETIME staging
+tg_st8 = mem.new(32)          # SYSTEMTIME staging
+tg_user = mem.new(1024)       # wide buffer for GetUserNameExW
+tg_out_tok2 = mem.new(8)     # token handle slot (thread or process)
+tg_stats = mem.new(256)      # TOKEN_STATISTICS buffer
+tg_out_tlen2 = mem.new(8)    # GetTokenInformation return length
+tg_luid_lo = 0               # AuthenticationId of the current logon session
+tg_luid_hi = 0
+
+
+def _tg_pow2(k):
+    # 2^k by repeated multiplication (the Pow binary op is not supported)
+    r2 = 1
+    i = 0
+    while i < k:
+        r2 = r2 * 2
+        i = i + 1
+    return r2
+
+
+def _tg_bit(x, k):
+    # bit k of a positive integer: int division dance (no % op)
+    bq = int(x / _tg_pow2(k))
+    return bq - int(bq / 2) * 2
+
+
+def _tg_hexd(r):
+    # one hex digit (0-15) as a 1-char string
+    hxb = enc.utf8_bytes("0123456789ABCDEF")
+    return enc.utf8_to_str(bytes.slice(hxb, r, 1))
+
+
+def _tg_hex(hn0):
+    # int -> hex string (uppercase); V1: params are read-only -> local copy
+    hn = hn0
+    if hn == 0:
+        return "0"
+    out = ""
+    while hn > 0:
+        dq = int(hn / 16)
+        r = hn - dq * 16
+        out = _tg_hexd(r) + out
+        hn = dq
+    return out
+
+
+def _tg_two(n):
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+
+def _tg_ft_str(filetime):
+    # FILETIME (u64, 100ns ticks since 1601) -> "YYYY-MM-DD HH:MM:SS"
+    mem.set_le(tg_ft, 0, 8, filetime)
+    ft_ok = FileTimeToSystemTime(mem.ptr(tg_ft), mem.ptr(tg_st8))
+    if istype(ft_ok, types.INT):
+        if ft_ok == 0:
+            return "invalid-filetime"
+        sy = mem.get_le(tg_st8, 0, 2)
+        smo = mem.get_le(tg_st8, 2, 2)
+        sd = mem.get_le(tg_st8, 6, 2)
+        sh = mem.get_le(tg_st8, 8, 2)
+        smi = mem.get_le(tg_st8, 10, 2)
+        ss = mem.get_le(tg_st8, 12, 2)
+        return str(sy) + "-" + _tg_two(smo) + "-" + _tg_two(sd) + " " \
+            + _tg_two(sh) + ":" + _tg_two(smi) + ":" + _tg_two(ss)
+    return "bad-filetime"
+
+
+def _tg_etime_text(et):
+    # Kerberos encryption type id -> label
+    if et == 18:
+        return "AES256 (0x12)"
+    if et == 17:
+        return "AES128 (0x11)"
+    if et == 23:
+        return "RC4-HMAC (0x17)"
+    if et == 3:
+        return "DES-CBC-CRC (0x03)"
+    if et == 4:
+        return "DES-CBC-MD5 (0x04)"
+    return "etype " + str(et) + " (0x" + _tg_hex(et) + ")"
+
+
+def _tg_flags_text(fl):
+    # TicketFlags bit-field -> human labels (Rubeus-style)
+    out = ""
+    if _tg_bit(fl, 31) == 1:
+        out = out + "forwardable "
+    if _tg_bit(fl, 30) == 1:
+        out = out + "forwarded "
+    if _tg_bit(fl, 29) == 1:
+        out = out + "proxiable "
+    if _tg_bit(fl, 28) == 1:
+        out = out + "proxy "
+    if _tg_bit(fl, 24) == 1:
+        out = out + "renewable "
+    if _tg_bit(fl, 23) == 1:
+        out = out + "initial(TGT) "
+    if _tg_bit(fl, 22) == 1:
+        out = out + "pre_authent "
+    if _tg_bit(fl, 21) == 1:
+        out = out + "hw_authent "
+    if _tg_bit(fl, 18) == 1:
+        out = out + "ok_as_delegate "
+    if out == "":
+        out = "none"
+    return out + "(0x" + _tg_hex(fl) + ")"
+
+
+def _tg_us(ptr, n16):
+    # copy n16 bytes from a raw pointer and decode UTF-16LE
+    RtlMoveMemory(mem.ptr(tg_strbuf), ptr, n16)
+    return enc.utf16lez_to_str(mem.read(tg_strbuf, 0, n16))
+
+
+def _tg_fill_luid():
+    # logon-session LUID (AuthenticationId) of the current token: the thread
+    # token (impersonation) if any, else the process token. TOKEN_STATISTICS
+    # x64: ... AuthenticationId@8 (LUID: low u32@8, high u32@12)
+    mem.set_le(tg_out_tok2, 0, 8, 0)
+    tt = OpenThreadToken(0 - 2, 8, 0, mem.ptr(tg_out_tok2))   # -2 = current thread pseudo-handle
+    have = 0
+    if istype(tt, types.INT):
+        if tt != 0:
+            have = 1
+    if have == 0:
+        my_pid = GetCurrentProcessId()
+        hp = OpenProcess(0x0400, 0, my_pid)
+        if istype(hp, types.INT):
+            if hp != 0:
+                ot = OpenProcessToken(hp, 8, mem.ptr(tg_out_tok2))
+                if istype(ot, types.INT):
+                    if ot != 0:
+                        have = 1
+                CloseHandle(hp)
+    if have == 0:
+        print("[triage] cannot open any token to find the logon session")
+        return -1
+    tok = mem.get_le(tg_out_tok2, 0, 8)
+    mem.set_le(tg_out_tlen2, 0, 8, 256)
+    gi = GetTokenInformation(tok, 10, mem.ptr(tg_stats), 256, mem.ptr(tg_out_tlen2))   # TokenStatistics=10
+    CloseHandle(tok)
+    if istype(gi, types.INT):
+        if gi == 0:
+            return -1
+    else:
+        return -1
+    tg_luid_lo = mem.get_le(tg_stats, 8, 4)
+    tg_luid_hi = mem.get_le(tg_stats, 12, 4)
+    return 0
+
+
+def _tg_lookup_pkg(lsa):
+    # the registrable name varies by OS flavor: "Kerberos" on 2022/23H2
+    # (observed live), "Microsoft Kerberos" per the old SDK constants.
+    # Returns the package id or -1.
+    tg_kn = "Kerberos"
+    tg_kn_i = 0
+    while tg_kn_i < 2:
+        if tg_kn_i == 1:
+            tg_kn = "Microsoft Kerberos"
+        kb_b = enc.utf8_bytes(tg_kn)
+        mem.write(tg_kbname_buf, 0, kb_b)
+        mem.set_le(tg_kbname_buf, bytes.len(kb_b), 1, 0)
+        mem.set_le(tg_kbname, 0, 2, bytes.len(kb_b))
+        mem.set_le(tg_kbname, 2, 2, bytes.len(kb_b) + 1)
+        mem.set_le(tg_kbname, 8, 8, mem.ptr(tg_kbname_buf))
+        mem.set_le(tg_out_id, 0, 8, 0)
+        pres = LsaLookupAuthenticationPackage(lsa, mem.ptr(tg_kbname), mem.ptr(tg_out_id))
+        if istype(pres, types.INT):
+            if pres == 0:
+                return mem.get_le(tg_out_id, 0, 8)
+        tg_kn_i = tg_kn_i + 1
+    return -1
+
+
+def _tg_current_user():
+    # GetUserNameExW(NameSamCompatible) - reflects the thread token context
+    mem.set_le(tg_out_len, 0, 8, 512)
+    gu_r = GetUserNameExW(NAME_SAM_COMPATIBLE, mem.ptr(tg_user), mem.ptr(tg_out_len) + 0)
+    if istype(gu_r, types.INT):
+        if gu_r != 0:
+            n_chars = mem.get_le(tg_out_len, 0, 8)
+            if n_chars > 512:
+                n_chars = 512
+            return enc.utf16lez_to_str(mem.read(tg_user, 0, n_chars * 2))
+    return "(unknown)"
+
+
+def main():
+    config.set("POLY", "FFI", 1)
+    if sys.platform() != "windows":
+        print("[triage] windows-only module (lsa kerberos package)")
+        return 1
+
+    print("[triage] current context: " + _tg_current_user())
+
+    # (1) untrusted LSA connection
+    mem.set_le(tg_out_h, 0, 8, 0)
+    hres = LsaConnectUntrusted(mem.ptr(tg_out_h))
+    if istype(hres, types.INT):
+        if hres != 0:
+            print("[triage] LsaConnectUntrusted failed: " + str(hres))
+            return 1
+    else:
+        print("[triage] FFI fault on LsaConnectUntrusted")
+        return 1
+    lsa = mem.get_le(tg_out_h, 0, 8)
+
+    # (2) current logon session LUID, then the Kerberos package by name
+    if _tg_fill_luid() != 0:
+        return 1
+    print("[triage] logon session LUID: " + str(tg_luid_lo) + ":" + str(tg_luid_hi))
+    pkg = _tg_lookup_pkg(lsa)
+    if pkg < 0:
+        print("[triage] Kerberos LSA package not found on this host")
+        return 1
+
+    # (3) KERB_QUERY_TKT_CACHE_REQUEST (current session LUID)
+    mem.set_le(tg_req, 0, 4, KERB_QUERY_TKT_CACHE)
+    mem.set_le(tg_req, 8, 4, tg_luid_lo)
+    mem.set_le(tg_req, 12, 4, tg_luid_hi)
+    mem.set_le(tg_out_res, 0, 8, 0)
+    mem.set_le(tg_out_len, 0, 8, 0)
+    mem.set_le(tg_out_st, 0, 8, 0)
+    cres = LsaCallAuthenticationPackage(lsa, pkg, mem.ptr(tg_req), 16,
+                                        mem.ptr(tg_out_res), mem.ptr(tg_out_len),
+                                        mem.ptr(tg_out_st))
+    if istype(cres, types.INT):
+        if cres != 0:
+            print("[triage] LsaCallAuthenticationPackage failed: " + str(cres)
+                  + " protStatus=" + str(mem.get_le(tg_out_st, 0, 8)))
+            return 1
+    else:
+        print("[triage] FFI fault on LsaCallAuthenticationPackage")
+        return 1
+    prot = mem.get_le(tg_out_st, 0, 8)
+    if prot != 0:
+        print("[triage] Kerberos package refused the query (status " + str(prot) + ")")
+        return 1
+    resp = mem.get_le(tg_out_res, 0, 8)
+    rlen = mem.get_le(tg_out_len, 0, 8)
+    if resp == 0:
+        print("[triage] no response buffer (no tickets / session has no cache)")
+        return 0
+
+    # (4) parse KERB_QUERY_TKT_CACHE_RESPONSE
+    RtlMoveMemory(mem.ptr(tg_strbuf), resp, 8)
+    count = mem.get_le(tg_strbuf, 4, 4)
+    mtype = mem.get_le(tg_strbuf, 0, 4)
+    print("[triage] ticket cache: " + str(count) + " ticket(s), response "
+          + str(rlen) + " bytes (msg " + str(mtype) + ")")
+    i = 0
+    while i < count:
+        base = resp + 8 + 64 * i
+        # ServerName / RealmName (LPCWSTR buffers live in the LSA response)
+        RtlMoveMemory(mem.ptr(tg_strbuf), base + 0, 16)
+        sv_len = mem.get_le(tg_strbuf, 0, 2)
+        sv_ptr = mem.get_le(tg_strbuf, 8, 8)
+        RtlMoveMemory(mem.ptr(tg_strbuf), base + 16, 16)
+        rm_len = mem.get_le(tg_strbuf, 0, 2)
+        rm_ptr = mem.get_le(tg_strbuf, 8, 8)
+        # times + etype + flags
+        RtlMoveMemory(mem.ptr(tg_strbuf), base + 56, 8)
+        etype = mem.get_le(tg_strbuf, 0, 4)
+        flags = mem.get_le(tg_strbuf, 0 + 4, 4)
+        st = _tg_us(sv_ptr, sv_len)
+        rm = _tg_us(rm_ptr, rm_len)
+        t0 = 0
+        t1 = 0
+        t2 = 0
+        RtlMoveMemory(mem.ptr(tg_strbuf), base + 32, 24)
+        t0 = mem.get_le(tg_strbuf, 0, 8)
+        t1 = mem.get_le(tg_strbuf, 8, 8)
+        t2 = mem.get_le(tg_strbuf, 16, 8)
+        print("  #" + str(i) + " " + st + "  @" + rm)
+        print("      start " + _tg_ft_str(t0) + "   end " + _tg_ft_str(t1)
+              + "   renew " + _tg_ft_str(t2))
+        print("      " + _tg_etime_text(etype) + "   " + _tg_flags_text(flags))
+        print("___JSON___{\"type\":\"ticket\",\"server\":\"" + st
+              + "\",\"realm\":\"" + rm + "\",\"etype\":" + str(etype)
+              + ",\"flags\":" + str(flags) + ",\"luid\":0}")
+        i = i + 1
+    LsaFreeReturnBuffer(resp)
+    return 0
+
+main()

@@ -1,0 +1,15 @@
+# types - named value-type ids for istype() (namespace: types).
+#
+# istype(x, N) took bare numbers; named ids make the reads explicit.
+# These are the VM's VAL_* ids (src/vm_core.c, val_type_id).
+#
+# Lib rules (see modules/libs/README.md): names here are prefixed with the
+# namespace at inline time (types.INT -> types_INT); do not name a lib
+# function parameter like an owned name.
+
+OTHER = 0       # nil / fault-guard value (not one of the types below)
+INT = 1         # VAL_INT
+FLOAT = 2       # VAL_FLOAT
+STRING = 3      # VAL_STRING
+BOOL = 4        # VAL_BOOL
+BYTES = 5       # VAL_BYTES

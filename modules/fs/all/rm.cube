@@ -1,0 +1,61 @@
+# rm.cube - delete a file, zero fork, cross platform: pick the syscall of the
+# platform, no shell, no archive bit surprises. The OPSEC rollback companion
+# of fs.file_copy / write_backup chains (remove a staged artifact).
+#
+# Usage:
+#   cube> runbc fs.rm C:\Windows\Temp\csrv4.exe
+#   cube> runbc fs.rm /tmp/.croot
+#
+# META name: rm
+# META desc: delete a file via native calls (fs rollback / opsec cleanup)
+# META platform: any
+# META pack: fs
+
+#import types
+
+lib("kernel32.dll")
+extern("int DeleteFileW(void* lpFileName)")
+lib("libc.so.6")
+extern("int unlink(const char* path)")
+
+rm_is_win = 0
+
+
+def _rm_utf16(s):
+    b = enc.utf16lez(s)
+    h = mem.new(bytes.len(b) + 2)
+    mem.write(h, 0, b)
+    return mem.ptr(h)
+
+
+def main():
+    config.set("POLY", "FFI", 1)
+    config.set("POLY", "FS", 1)
+    if args.count() < 1:
+        print("usage: fs.rm <path>")
+        return 1
+    p = args.get(0)
+    if sys.platform() == "windows":
+        r = DeleteFileW(_rm_utf16(p))
+        if istype(r, types.INT):
+            if r != 0:
+                print("[rm] deleted: " + p)
+                print("___JSON___{\"type\":\"rm\",\"path\":\"" + p + "\",\"ok\":\"1\"}")
+                return 0
+            print("[rm] DeleteFileW failed GetLastError=" + str(ffi.last_err())
+                  + " (32=locked by a running process)")
+            return 1
+        print("[rm] fault guard DeleteFileW")
+        return 1
+    r = unlink(p)
+    if istype(r, types.INT):
+        if r == 0:
+            print("[rm] deleted: " + p)
+            print("___JSON___{\"type\":\"rm\",\"path\":\"" + p + "\",\"ok\":\"1\"}")
+            return 0
+        print("[rm] unlink rc=" + str(r) + " errno=" + str(ffi.last_err()))
+        return 1
+    print("[rm] fault guard unlink")
+    return 1
+
+main()

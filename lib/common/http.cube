@@ -1,0 +1,87 @@
+# http - raw HTTP/1.0 GET over TCP (namespace: http).
+#
+# Raw TCP through the net.* hostcalls: no WinINet/WinHTTP/curl anywhere.
+# HTTP/1.0 (connection close), read to EOF, header/body split on the
+# first "\r\n\r\n". The whole response lives in one MEM buffer; the
+# caller reads the body at http.body for (http.total - http.body) bytes.
+# For TLS staging see libs/win/https.cube (runner http hostcall).
+#
+#   buf = http.get(host, port, path)   # port as a STRING, e.g. "8000"
+#     -> mem handle with the response, or 0 on failure (see http.err)
+#   http.total   = total response length (headers + body)
+#   http.body    = offset of the body inside the buffer
+#   http.status  = first line, e.g. "HTTP/1.0 200 OK"
+#   http.err     = "" when OK, else a short reason
+
+MAX = 2097152              # 2 MB response cap
+CRLFCRLF = 168626701       # "\r\n\r\n" as little-endian u32
+
+total = 0
+body = 0
+status = ""
+err = ""
+
+
+def get(host, port, path):
+    # GET <path> HTTP/1.0, read to EOF. Returns the response buffer or 0.
+    err = ""
+    total = 0
+    body = 0
+    status = ""
+    h_sock = net.connect(host, port)
+    if h_sock == 0 - 1:
+        err = "connect failed to " + host + ":" + port
+        return 0
+    h_req = "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\n\r\n"
+    h_n = net.send(h_sock, enc.utf8_bytes(h_req))
+    if h_n < 0:
+        err = "send failed (connection refused?)"
+        net.close(h_sock)
+        return 0
+    h_buf = mem.new(MAX + 16)
+    h_got = 0
+    while 1:
+        if net.poll(h_sock, 5000) != 1:
+            break
+        h_chunk = net.recv_bytes(h_sock, 16384)
+        h_n = bytes.len(h_chunk)
+        if h_n == 0:
+            break
+        if h_got + h_n > MAX:
+            net.close(h_sock)
+            err = "response larger than 2MB"
+            return 0
+        mem.write(h_buf, h_got, h_chunk)
+        h_got = h_got + h_n
+    net.close(h_sock)
+    if h_got == 0:
+        err = "no data from " + host + ":" + port + " (timeout?)"
+        return 0
+    # locate the end of the headers: first "\r\n\r\n"
+    h_pos = 0
+    h_off = 0 - 1
+    while h_pos + 4 <= h_got:
+        h_hit = mem.find_byte(h_buf, 13, h_pos)
+        if h_hit < 0:
+            break
+        if h_hit + 4 > h_got:
+            break
+        if mem.get_le(h_buf, h_hit, 4) == CRLFCRLF:
+            h_off = h_hit + 4
+            break
+        h_pos = h_hit + 1
+    if h_off < 0:
+        err = "no HTTP header terminator"
+        return 0
+    if h_got - h_off == 0:
+        err = "empty body (404?)"
+        return 0
+    h_sl = mem.find_byte(h_buf, 13, 0)
+    if h_sl < 0:
+        h_sl = h_got
+    if h_sl > 80:
+        h_sl = 80
+    status = enc.utf8_to_str(mem.read(h_buf, 0, h_sl))
+    total = h_got
+    body = h_off
+    return h_buf

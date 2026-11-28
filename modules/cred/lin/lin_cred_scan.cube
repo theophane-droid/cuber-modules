@@ -1,0 +1,301 @@
+# lin_cred_scan.cube - recursive scan of configuration files / creds.
+#
+# Goal (Linux, authorized engagement, non-root user):
+#   - recursively list directories via native FFI opendir/readdir_r/stat
+#     (ZERO fork: no system command is ever launched)
+#   - for every regular file < 1 MiB whose name matches the filters
+#     (*.cnf *.conf *.ini *.php *.env *.sh, *credential*), read the content in
+#     8192-byte chunks (FFI open/read/close) and look for patterns:
+#       password= | passwd | pwd= | credential(s) | "BEGIN ... PRIVATE KEY"
+#   - /etc/sudoers.d is also scanned as a direct listing (all regular files,
+#     no filter): a NOPASSWD/ALL= line produces a "sudoers" type finding
+#     (sudo privesc lead).
+#
+# Output:
+#   [HIT] <path>:<line>  <matched line truncated to 200 chars>
+#   ___JSON___{"type":"cred|privkey|sudoers","path":"...","line":N,"text":"..."}
+#   (one ___JSON___ line per finding, for operator exploitation)
+#
+# Usage:
+#   cube> runbc lin_cred_scan.bc                       (defaults: /opt /var/www /home /etc)
+#   cube> runbc lin_cred_scan.bc /var/www /opt          (explicit directories)
+#   Standalone: ./build/cuber lin_cred_scan.bc [/dir ...]
+#
+# Known limitations (documented):
+#   - readdir_r (glibc <= 2.36, Debian 12 OK) to read the dirent fields into
+#     a MEM buffer (the FFI cannot dereference a raw pointer, so
+#     readdir_r writes into a memory handle that we read back).
+#   - a line > ~8 KB is truncated to its first chunk (rare in configs).
+#   - symlinks not followed (loop protection); unknown d_type -> stat fallback.
+#
+# META name: lin_cred_scan
+# META desc: recursive credential scan of config files and sudoers drop-ins, zero fork
+# META platform: linux
+# META pack: cred
+# META arg: dir "root directory to scan (repeatable; default: /opt /var/www /home /etc)"
+# META arg: sudoersdir "sudoers drop-in directory scanned directly" default=/etc/sudoers.d
+
+#import types
+#import walk
+#import str
+#import json
+
+lib("libc.so.6")
+extern("DIR* opendir(const char* name)")
+extern("int readdir_r(DIR* dirp, struct dirent* entry, struct dirent** result)")
+extern("int closedir(DIR* dirp)")
+extern("int open(const char* pathname, int flags)")
+extern("long read(int fd, void* buf, unsigned long count)")
+extern("int close(int fd)")
+
+# ---- shared MEM buffers (allocated once in main, never per call:
+# ---- handles are only freed at the end of the job) ----
+# cs_sbh   : struct stat (256 B)        cs_dh  : struct dirent (1 KB)
+# cs_dslot : dirent** result (8 B)      cs_cb  : carry+chunk read (24 KB)
+cs_sbh = 0
+cs_dh = 0
+cs_dslot = 0
+cs_cb = 0
+cs_queue = ""      # BFS queue of directories to walk (separated by \n)
+cs_sudo_dir = "/etc/sudoers.d"   # overridable via the sudoersdir=<path> arg (for tests)
+cs_found = 0
+cs_scan = 0
+sf_sudoers = 0   # flag: current file comes from /etc/sudoers.d
+
+CHUNK = 8192
+CARRYSZ = 16384
+MAXFILE = 1048576
+
+def _cs_wanted(w_name):
+    # name filters: credential-ish extensions + *credential*
+    w_hit = 0
+    if text.endswith(w_name, ".cnf"): w_hit = 1
+    if text.endswith(w_name, ".conf"): w_hit = 1
+    if text.endswith(w_name, ".ini"): w_hit = 1
+    if text.endswith(w_name, ".php"): w_hit = 1
+    if text.endswith(w_name, ".env"): w_hit = 1
+    if text.endswith(w_name, ".sh"): w_hit = 1
+    if text.endswith(w_name, ".pem"): w_hit = 1
+    if text.endswith(w_name, ".key"): w_hit = 1
+    # extensionless ssh private keys: id_rsa, id_dsa, id_ecdsa, id_ed25519
+    if text.contains(w_name, "id_rsa"): w_hit = 1
+    if text.contains(w_name, "id_dsa"): w_hit = 1
+    if text.contains(w_name, "id_ecdsa"): w_hit = 1
+    if text.contains(w_name, "id_ed25519"): w_hit = 1
+    if text.contains(w_name, "credential"): w_hit = 1
+    if text.contains(w_name, "Credential"): w_hit = 1
+    if text.contains(w_name, "CREDENTIAL"): w_hit = 1
+    return w_hit
+
+def _cs_match(cm_path, cm_line, cm_text):
+    # called for EVERY complete line: matches the patterns and emits the finding
+    cm_hit = ""
+    if sf_sudoers == 1:
+        if text.re_match("[Nn][Oo][Pp][Aa][Ss][Ss][Ww][Dd]|[Aa][Ll][Ll][[:space:]]*=", cm_text) == 1:
+            cm_hit = "sudoers"
+    if cm_hit == "":
+        if text.re_match("[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][[:space:]]*=|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd][[:space:]]*=|[Cc][Rr][Ee][Dd][Ee][Nn][Tt]([Ii][Aa][Ll])?", cm_text) == 1:
+            cm_hit = "cred"
+    if cm_hit == "":
+        if text.re_match("[Bb][Ee][Gg][Ii][Nn].*[Pp][Rr][Ii][Vv][Aa][Tt][Ee][[:space:]][Kk][Ee][Yy]", cm_text) == 1:
+            cm_hit = "privkey"
+    if cm_hit != "":
+        cm_t = cm_text
+        if len(cm_t) > 200:
+            cm_t = str.slice(cm_t, 0, 200) + "..."
+        print("[HIT] " + cm_path + ":" + str(cm_line) + "  " + cm_t)
+        print("___JSON___{\"type\":\"" + cm_hit + "\",\"path\":\"" + json.escape(cm_path) + "\",\"line\":" + str(cm_line) + ",\"text\":\"" + json.escape(cm_t) + "\"}")
+        cs_found = cs_found + 1
+    return 0
+
+def _cs_scan_file(sf_path):
+    # scans a file line by line, 8192-byte chunks via FFI.
+    # sf_* globals: this function IS a leaf (only calls helpers with
+    # disjoint prefixes: cm_/es_/sl_), hence no collision.
+    sf_r = stat(sf_path, mem.ptr(cs_sbh))
+    if istype(sf_r, types.INT):
+        if sf_r != 0:
+            return 0                  # stat failed (permissions/race)
+    else:
+        return 0                      # FFI fault guard (nil return)
+    sf_mode = mem.get_le(cs_sbh, 24, 4)
+    if sf_mode / 4096 != 8:
+        return 0                      # not a regular file
+    sf_size = mem.get_le(cs_sbh, 48, 8)
+    cs_scan = cs_scan + 1
+    if sf_size > MAXFILE:
+        print("[skip] >1MiB: " + sf_path)
+        return 0
+    if sf_size == 0:
+        return 0
+    sf_fd = open(sf_path, 0)          # O_RDONLY
+    if sf_fd < 0:
+        return 0
+    sf_carry = 0                      # bytes of the current line carried across chunks
+    sf_line = 0
+    while 1:
+        # read directly BEHIND the carry in the shared buffer
+        sf_n = read(sf_fd, mem.ptr(cs_cb) + sf_carry, CHUNK)
+        if sf_n <= 0:
+            break
+        sf_total = sf_carry + sf_n
+        sf_pos = 0
+        if sf_total >= CARRYSZ:
+            sf_total = CARRYSZ        # buffer size safety cap
+        while 1:
+            sf_nl = mem.find_byte(cs_cb, 10, sf_pos)
+            if sf_nl < 0:
+                break
+            if sf_nl >= sf_total:
+                break
+            sf_line = sf_line + 1
+            sf_b = mem.read(cs_cb, sf_pos, sf_nl - sf_pos)
+            sf_pos = sf_nl + 1
+            if bytes.len(sf_b) > 3:
+                _cs_match(sf_path, sf_line, enc.utf8_to_str(sf_b))
+        if sf_nl < 0:
+            if sf_pos == 0:
+                # no line ending FOUND before sf_total and nothing consumed:
+                # physical line >= 8 KB (rare in configs). The accumulated
+                # content is handled as a truncated line, the rest of the
+                # physical line continues in the next chunk.
+                sf_line = sf_line + 1
+                sf_b = mem.read(cs_cb, 0, sf_total)
+                if bytes.len(sf_b) > 3:
+                    _cs_match(sf_path, sf_line, enc.utf8_to_str(sf_b))
+                sf_carry = 0
+            else:
+                if sf_pos < sf_total:
+                    mem.copy(cs_cb, 0, cs_cb, sf_pos, sf_total - sf_pos)
+                    sf_carry = sf_total - sf_pos
+                else:
+                    sf_carry = 0
+        else:
+            # sf_nl >= sf_total: the newline found is a stale residue at
+            # the end of the buffer (previous read), not in the chunk.
+            # buffer (previous read), not in the current chunk.
+            if sf_pos < sf_total:
+                mem.copy(cs_cb, 0, cs_cb, sf_pos, sf_total - sf_pos)
+                sf_carry = sf_total - sf_pos
+            else:
+                sf_carry = 0
+    close(sf_fd)
+    if sf_carry > 0:
+        sf_line = sf_line + 1
+        sf_b = mem.read(cs_cb, 0, sf_carry)
+        if bytes.len(sf_b) > 3:
+            _cs_match(sf_path, sf_line, enc.utf8_to_str(sf_b))
+    return 0
+
+def _cs_scan_dir(sd_path):
+    # walk a directory (FFI opendir/readdir_r). sd_* globals are exclusive
+    # to this function; recursive calls go through the BFS queue (cs_queue)
+    # so no sd_* state survives between two iterations.
+    sd_dirp = opendir(sd_path)
+    if sd_dirp == 0:
+        return 0                      # unreadable (permissions) -> silent
+    while 1:
+        mem.set_le(cs_dslot, 0, 8, 0)
+        sd_r = readdir_r(sd_dirp, mem.ptr(cs_dh), mem.ptr(cs_dslot))
+        if sd_r != 0:
+            break
+        if mem.get_le(cs_dslot, 0, 8) == 0:
+            break                     # end of directory
+        sd_type = mem.get_le(cs_dh, 18, 1)     # dirent.d_type
+        sd_name = enc.cstrz_to_str(mem.read(cs_dh, 19, 256))
+        sd_skip = 0
+        if sd_name == ".":
+            sd_skip = 1
+        if sd_name == "..":
+            sd_skip = 1
+        if sd_skip == 0:
+            sd_full = sd_path + "/" + sd_name
+            if sd_type == 4:
+                walk.push(sd_full)         # DT_DIR -> BFS queue
+            else:
+                if sd_type == 8:
+                    if _cs_wanted(sd_name) == 1:
+                        sf_sudoers = 0
+                        _cs_scan_file(sd_full)
+                else:
+                    if sd_type == 0:
+                        # DT_UNKNOWN (some filesystems) -> stat fallback
+                        if walk.kind(sd_full) == 8:
+                            if _cs_wanted(sd_name) == 1:
+                                sf_sudoers = 0
+                                _cs_scan_file(sd_full)
+                        else:
+                            if walk.kind(sd_full) == 4:
+                                walk.push(sd_full)
+    closedir(sd_dirp)
+    return 0
+
+def _cs_scan_sudoers():
+    # /etc/sudoers.d as a DIRECT listing: all regular files, filter off.
+    # A NOPASSWD entry = sudo privesc lead -> finding type "sudoers".
+    ss_dirp = opendir(cs_sudo_dir)
+    if ss_dirp == 0:
+        print("[info] " + cs_sudo_dir + " unreadable or missing")
+        return 0
+    while 1:
+        mem.set_le(cs_dslot, 0, 8, 0)
+        ss_r = readdir_r(ss_dirp, mem.ptr(cs_dh), mem.ptr(cs_dslot))
+        if ss_r != 0:
+            break
+        if mem.get_le(cs_dslot, 0, 8) == 0:
+            break
+        ss_type = mem.get_le(cs_dh, 18, 1)
+        ss_name = enc.cstrz_to_str(mem.read(cs_dh, 19, 256))
+        ss_skip = 0
+        if ss_type == 8:
+            ss_skip = 0
+        else:
+            ss_skip = 1
+        if ss_name == ".":
+            ss_skip = 1
+        if ss_name == "..":
+            ss_skip = 1
+        if ss_skip == 0:
+            if text.startswith(ss_name, ".") == 0:
+                print("[sudo] sudoers rule detected: " + cs_sudo_dir + "/" + ss_name)
+                print("___JSON___{\"type\":\"sudoers\",\"path\":\"" + cs_sudo_dir + "/" + ss_name + "\",\"line\":0,\"text\":\"file\"}")
+                cs_found = cs_found + 1
+                sf_sudoers = 1
+                _cs_scan_file(cs_sudo_dir + "/" + ss_name)
+    closedir(ss_dirp)
+    return 0
+
+def main():
+    config.set("POLY", "FFI", 1)
+    cs_sbh = mem.new(256)
+    walk.init()
+    cs_dh = mem.new(1024)
+    cs_dslot = mem.new(8)
+    cs_cb = mem.new(CARRYSZ + CHUNK)
+
+    mn_n = args.count()
+    mn_i = 0
+    while mn_i < mn_n:
+        mn_raw = args.get(mn_i)
+        if text.startswith(mn_raw, "sudoersdir="):
+            cs_sudo_dir = text.replace(mn_raw, "sudoersdir=", "")
+        else:
+            walk.push(mn_raw)
+        mn_i = mn_i + 1
+    else:
+        walk.push("/opt")
+        walk.push("/var/www")
+        walk.push("/home")
+        walk.push("/etc")
+
+    print("[scan]Lin cred scan start")
+    _cs_scan_sudoers()
+    while 1:
+        mn_cur = walk.pop()
+        if mn_cur == "":
+            break
+        _cs_scan_dir(mn_cur)
+    print("[scan]Files scanned: " + str(cs_scan) + ", findings: " + str(cs_found))
+    return 0
+
+main()

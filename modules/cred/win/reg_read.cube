@@ -1,0 +1,223 @@
+# reg_read.cube - read a single registry value, zero fork (advapi32
+# RegGetValueA, two-pass). Typical credential-hunting use: auto-logon
+# credentials planted on hosts (HKLM\SOFTWARE\Microsoft\Windows NT\
+# CurrentVersion\Winlogon DefaultUserName / DefaultPassword).
+#
+# Usage (cuber console):
+#   cube> runbc ./reg_read.cube -- HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" DefaultPassword
+#   cube> runbc ./reg_read.cube -- HKCU "Console" ScreenColors
+#   cube> runbc ./reg_read.cube -- HKU "S-1-5-21-...\Software\..." ValueName
+# Standalone:
+#   cuber.exe reg_read.bc HKCU "Console" ScreenColors
+#
+# Hives: HKLM | HKCU | HKU (+ alias HKCR, HKCC). Subkeys and value names are
+# case-insensitive (native registry semantics). Handles REG_SZ / EXPAND_SZ
+# (decoded; %VAR% left raw), DWORD, QWORD, BINARY (hex_DUMP, truncated above
+# 512 bytes) and MULTI_SZ.
+# Requires 64-bit cuber + POLY FFI (auto-enabled).
+#
+# META name: reg_read
+# META desc: read one registry value (SZ/DWORD/QWORD/BINARY/MULTI_SZ) via advapi32, zero fork
+# META platform: windows
+# META pack: cred
+# META arg: hive "registry hive to read from" required choices=HKLM,HKCU,HKU,HKCR,HKCC
+# META arg: subkey "subkey path under the hive (e.g. SOFTWARE\Microsoft\...)" required
+# META arg: value "registry value name to read" required
+
+lib("advapi32.dll")
+extern("LSTATUS WINAPI RegGetValueA(HKEY hkey, LPCSTR lpSubKey, LPCSTR lpValue, DWORD dwFlags, LPDWORD pdwType, void* pvData, LPDWORD pcbData)")
+
+RRF_RT_ANY = 0x0000FFFF
+HKEY_CLASSES_ROOT = 0x80000000
+HKEY_CURRENT_USER = 0x80000001
+HKEY_LOCAL_MACHINE = 0x80000002
+HKEY_USERS = 0x80000003
+HKEY_CURRENT_CONFIG = 0x80000005
+
+REG_NONE = 0
+REG_SZ = 1
+REG_EXPAND_SZ = 2
+REG_BINARY = 3
+REG_DWORD = 4
+REG_MULTI_SZ = 7
+REG_QWORD = 11
+
+
+def rr_type_name(t):
+    if t == REG_SZ:
+        return "REG_SZ"
+    if t == REG_EXPAND_SZ:
+        return "REG_EXPAND_SZ"
+    if t == REG_BINARY:
+        return "REG_BINARY"
+    if t == REG_DWORD:
+        return "REG_DWORD"
+    if t == REG_MULTI_SZ:
+        return "REG_MULTI_SZ"
+    if t == REG_QWORD:
+        return "REG_QWORD"
+    if t == REG_NONE:
+        return "REG_NONE"
+    return "REG_" + str(t)
+
+
+def rr_lstatus_name(s):
+    if s == 0:
+        return "OK"
+    if s == 2:
+        return "KEY/VALUE NOT FOUND"
+    if s == 5:
+        return "ACCESS DENIED"
+    if s == 234:
+        return "MORE DATA"
+    if s == 122:
+        return "INSUFFICIENT BUFFER"
+    if s == 1010:
+        return "BAD KEY"
+    return "LSTATUS " + str(s)
+
+
+def rr_hex(b, cap):
+    rr_h_n = bytes.len(b)
+    if rr_h_n > cap:
+        rr_h_use = bytes.slice(b, 0, cap)
+        return bytes.to_hex(rr_h_use) + "..(" + str(rr_h_n) + " bytes total)"
+    return bytes.to_hex(b)
+
+
+def rr_multisz(b):
+    # NUL-separated UTF-16, double-NUL terminated -> "a | b | c"
+    rr_m_out = ""
+    rr_m_off = 0
+    rr_m_n = bytes.len(b)
+    rr_m_run = 1
+    while rr_m_run == 1:
+        if rr_m_off + 2 > rr_m_n:
+            break
+        rr_m_end = -1
+        rr_m_i = rr_m_off
+        while rr_m_i + 2 <= rr_m_n:
+            if bytes.get_le(b, rr_m_i, 2) == 0:
+                rr_m_end = rr_m_i
+                break
+            rr_m_i = rr_m_i + 2
+        if rr_m_end < 0:
+            rr_m_end = rr_m_n
+        if rr_m_end > rr_m_off:
+            rr_m_item = enc.utf16lez_to_str(bytes.slice(b, rr_m_off, rr_m_end - rr_m_off), 0, 4096)
+            if rr_m_item != "":
+                if rr_m_out == "":
+                    rr_m_out = rr_m_item
+                else:
+                    rr_m_out = rr_m_out + " | " + rr_m_item
+        if rr_m_end + 2 > rr_m_n:
+            break
+        if bytes.get_le(b, rr_m_end, 2) == 0:
+            if rr_m_end + 4 <= rr_m_n:
+                if bytes.get_le(b, rr_m_end + 2, 2) == 0:
+                    break
+        rr_m_off = rr_m_end + 2
+    return rr_m_out
+
+
+def main():
+    config.set("POLY", "FFI", 1)
+
+    if sys.platform() != "windows":
+        print("reg_read: windows-only module (advapi32)")
+        return 1
+    if sys.ptr_size() != 8:
+        print("reg_read: FFI requires a 64-bit cuber build")
+        return 1
+
+    rr_a_n = args.count()
+    if rr_a_n < 3:
+        print("usage: reg_read <HKLM|HKCU|HKU|HKCR|HKCC> <subkey> <value>")
+        print(" example: reg_read HKLM \"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" DefaultPassword")
+        return 1
+
+    rr_a_hive = args.get(0)
+    rr_hive = 0
+    if rr_a_hive == "HKLM":
+        rr_hive = HKEY_LOCAL_MACHINE
+    if rr_a_hive == "HKCU":
+        rr_hive = HKEY_CURRENT_USER
+    if rr_a_hive == "HKU":
+        rr_hive = HKEY_USERS
+    if rr_a_hive == "HKCR":
+        rr_hive = HKEY_CLASSES_ROOT
+    if rr_a_hive == "HKCC":
+        rr_hive = HKEY_CURRENT_CONFIG
+    if rr_hive == 0:
+        print("reg_read: unknown hive '", rr_a_hive, "' (HKLM|HKCU|HKU|HKCR|HKCC)")
+        return 1
+
+    rr_subkey = args.get(1)
+    rr_value = args.get(2)
+
+    # pass 1: size + type query
+    rr_type = mem.new(4)
+    mem.set_le(rr_type, 0, 4, 0)
+    rr_sizeh = mem.new(4)
+    mem.set_le(rr_sizeh, 0, 4, 0)
+    rr_st = RegGetValueA(rr_hive, rr_subkey, rr_value, RRF_RT_ANY, mem.ptr(rr_type), 0, mem.ptr(rr_sizeh))
+    if rr_st != 0:
+        if rr_st != 234:
+            print("reg_read: FAILED ", rr_a_hive, "\\", rr_subkey, " :: ", rr_value,
+                  "  -> ", rr_st, " (", rr_lstatus_name(rr_st), ")")
+            return 1
+    rr_sz = mem.get_le(rr_sizeh, 0, 4)
+    rr_t = mem.get_le(rr_type, 0, 4)
+
+    # REG_SZ/EXPAND_SZ sizes are in BYTES; quote the buffer once
+    if rr_sz <= 0:
+        rr_sz = 0
+    if rr_sz > 1048576:
+        print("reg_read: value too large (", rr_sz, " bytes), refusing")
+        return 1
+    if rr_sz == 0:
+        print(rr_a_hive, "\\", rr_subkey, "\\", rr_value, " : ", rr_type_name(rr_t), " = (empty)")
+        return 0
+
+    rr_buf = mem.new(rr_sz)
+    rr_st2 = RegGetValueA(rr_hive, rr_subkey, rr_value, RRF_RT_ANY,
+                         mem.ptr(rr_type), mem.ptr(rr_buf), mem.ptr(rr_sizeh))
+    if rr_st2 != 0:
+        print("reg_read: read failed, lstatus=", rr_st2, " (", rr_lstatus_name(rr_st2), ")")
+        return 1
+    rr_got = mem.get_le(rr_sizeh, 0, 4)
+    if rr_got < 0:
+        rr_got = 0
+    if rr_got > rr_sz:
+        rr_got = rr_sz
+    rr_blob = mem.read(rr_buf, 0, rr_got)
+    rr_t = mem.get_le(rr_type, 0, 4)
+
+    print(rr_a_hive + "\\" + rr_subkey + " :: " + rr_value)
+    print("  type : " + rr_type_name(rr_t))
+
+    if rr_t == REG_SZ:
+        print("  value: ", enc.cstrz_to_str(rr_blob))
+        return 0
+    if rr_t == REG_EXPAND_SZ:
+        print("  value: ", enc.cstrz_to_str(rr_blob), "   (percent-variables left raw)")
+        return 0
+    if rr_t == REG_DWORD:
+        if bytes.len(rr_blob) >= 4:
+            print("  value: ", bytes.get_le(rr_blob, 0, 4), "  (hex ", bytes.to_hex(bytes.slice(rr_blob, 0, 4)), ")")
+        return 0
+    if rr_t == REG_QWORD:
+        if bytes.len(rr_blob) >= 8:
+            print("  value: ", bytes.get_le(rr_blob, 0, 8))
+        return 0
+    if rr_t == REG_BINARY:
+        print("  value(hex): ", rr_hex(rr_blob, 512))
+        return 0
+    if rr_t == REG_MULTI_SZ:
+        print("  value: ", rr_multisz(rr_blob))
+        return 0
+    print("  value(hex): ", rr_hex(rr_blob, 512))
+    return 0
+
+
+main()

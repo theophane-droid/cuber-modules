@@ -1,0 +1,43 @@
+# file_chmod.cube - chmod a file via native FFI.
+#
+# Useful to make the cuber binary pushed onto the target executable
+# (operator upload -> ~webops/.sysd/cuber -> chmod 0755), without a shell
+# (no system command shows up in ps). The octal parse + the chmod call
+# live in the shared file lib (libs/lin/file.cube).
+#
+# Usage:
+#   cube> runbc fs.file_chmod <path> [mode_octal]   (default mode: 0755)
+#   cube> runbc fs.file_chmod /tmp/.croot 0755
+#
+# META name: file_chmod
+# META desc: chmod a file (0755 by default) via libc, no shell involved
+# META platform: linux
+# META pack: fs
+# META arg: path "target file path" required
+# META arg: mode_octal "octal permission bits" default=0755
+
+#import file
+
+def main():
+    config.set("POLY", "FS", 1)
+    config.set("POLY", "FFI", 1)
+    fc_n = args.count()
+    if fc_n < 1:
+        print("usage: file_chmod <path> [mode_octal=0755]")
+        return 1
+    fc_path = args.get(0)
+    fc_mode = "0755"
+    if fc_n >= 2:
+        fc_mode = args.get(1)
+    fc_r = file.set_mode(fc_path, fc_mode)
+    if fc_r == 0:
+        print("[file_chmod] chmod " + fc_mode + " OK on " + fc_path)
+        print("___JSON___{\"type\":\"chmod\",\"path\":\"" + fc_path + "\",\"mode\":\"" + fc_mode + "\"}")
+        return 0
+    if fc_r < 0:
+        print("[file_chmod] mode is not octal: " + fc_mode)
+        return 1
+    print("[file_chmod] chmod failed (errno via FFI_LAST_ERR=" + str(ffi.last_err()) + ")")
+    return 1
+
+main()

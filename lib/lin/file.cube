@@ -1,0 +1,51 @@
+# file - filesystem helpers, linux (namespace: file).
+#
+# The two fs/lin modules (file_chmod, file_copy) share the octal-mode
+# parse + the chmod FFI; copy additionally does the read/write dance.
+# Everything goes through the fs.* hostcalls + one libc extern, no fork.
+#
+#   file.set_mode(path, mode_octal) -> 0 ok / 1 chmod failed / -1 bad mode
+#   file.copy(src, dst, mode_octal) -> bytes written, -1 when the source
+#       is unreadable or the write is short (the destination is chmod'ed
+#       only after a complete write; a failed chmod still returns the
+#       bytes written - check with set_mode when it matters)
+#
+# Named set_mode (not chmod): a lib-owned "chmod" would shadow the libc
+# extern inside every module that imports this lib.
+#
+# Locals are flat globals V1: each function prefixes its locals (sm_/cp_).
+
+#import types
+#import num
+
+lib("libc.so.6")
+extern("int chmod(const char* path, unsigned int mode)")
+
+
+def set_mode(path, mode):
+    # octal mode string ("0755") -> chmod(2); 0 ok / 1 failed / -1 bad mode
+    sm_dec = num.octal(mode)
+    if sm_dec < 0:
+        return 0 - 1
+    sm_r = chmod(path, sm_dec)
+    if istype(sm_r, types.INT):
+        if sm_r == 0:
+            return 0
+        return 1
+    return 1
+
+
+def copy(src, dst, mode):
+    # read src -> write dst -> chmod dst; bytes written, -1 on failure
+    cp_dec = num.octal(mode)
+    if cp_dec < 0:
+        return 0 - 1
+    cp_data = fs.read(src, 1)
+    if bytes.len(cp_data) == 0:
+        return 0 - 1
+    cp_w = fs.write(dst, cp_data)
+    if cp_w != bytes.len(cp_data):
+        return 0 - 1
+    if file.set_mode(dst, mode) != 0:
+        return cp_w
+    return cp_w

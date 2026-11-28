@@ -1,0 +1,69 @@
+# job - module entry boilerplate (namespace: job).
+#
+# Every module repeated the same prologue: platform guard, POLY flags,
+# key=value argument parsing and the usage line. The module now declares
+# its contract and calls job.ready once:
+#
+#     #import job
+#     job.usage = "usage: runbc load.inject_http host=<srv> pid=<n>"
+#     job.req = "host pid"
+#
+#     def main():
+#         if job.ready("windows", "FFI NET") == 0:
+#             return 1
+#
+# job.ready does, in one call:
+#   1. platform guard ("windows" / "linux" / "any"),
+#   2. config.set("POLY", <flag>, 1) for every known flag present in the
+#      space-separated policy string (e.g. "FFI NET"),
+#   3. required-argument check: every space-separated key of job.req must
+#      appear as "key=..." among the job args,
+#   4. returns 1 when the module may run, 0 after printing the failure
+#      (missing key first, then the job.usage line when set).
+#
+# The first missing key lands in job.missing.
+
+#import argv
+#import str
+
+usage = ""
+req = ""
+missing = ""
+
+
+def ready(platform, pol):
+    # platform guard + POLY flags + required args; 1 = run, 0 = failed
+    if platform != "any":
+        if sys.platform() != platform:
+            print("[job] " + platform + "-only module (this host: " + sys.platform() + ")")
+            return 0
+    # POLY flags: config.set needs LITERAL keys (V1: the key is a string
+    # pool id, a runtime-built string is a type error), so the known flags
+    # are set one by one behind a substring test.
+    if text.contains(pol, "FFI"):
+        config.set("POLY", "FFI", 1)
+    if text.contains(pol, "NET"):
+        config.set("POLY", "NET", 1)
+    if text.contains(pol, "FS"):
+        config.set("POLY", "FS", 1)
+    if text.contains(pol, "PROC"):
+        config.set("POLY", "PROC", 1)
+    jr_pos = 0
+    while 1:
+        jr_sp = text.find(req, " ", jr_pos)
+        if jr_sp < 0:
+            jr_end = len(req)
+        else:
+            jr_end = jr_sp
+        if jr_end > jr_pos:
+            jr_key = str.slice(req, jr_pos, jr_end)
+            if argv.get(jr_key) == "":
+                missing = jr_key
+                print("missing required argument: " + jr_key)
+                if usage != "":
+                    print(usage)
+                return 0
+        if jr_sp < 0:
+            break
+        jr_pos = jr_sp + 1
+    return 1

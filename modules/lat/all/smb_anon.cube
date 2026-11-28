@@ -1,0 +1,324 @@
+# smb_anon.cube - relay stone 2: SMB2 SESSION SETUP (SPNEGO/NTLM) from
+# bytecode, then TREE CONNECT of \\host\IPC$. Same machinery the relay will
+# run in forwarding mode (type1 -> server type2 -> type3): proves the client
+# frames, the SPNEGO/ASN.1 blobs and the NBT read/write loop end to end.
+#
+# Anonymous flow (null session):
+#   (1) SMB1-compat negotiate (byte-exact native replica, cf smb_probe)
+#   (2) SESSION_SETUP #1 - SecurityBlob = GSS SPNEGO negTokenInit wrapping a
+#       40-byte NTLM type1 (flags: UNICODE|REQ_TARGET|NTLM|ANONYMOUS|SIGN|NTLM2)
+#       -> expect MORE_PROCESSING_REQUIRED (0xC0000016) + type2 in the answer
+#   (3) SESSION_SETUP #2 - blob = negTokenResp wrapping a 72-byte anonymous
+#       type3 (empty lm/nt/domain/user/workstation) - echo the server
+#       SessionId from the type2 answer
+#       -> expect SUCCESS (or the server's null-session policy error, which
+#          is itself range intel)
+#   (4) TREE CONNECT \\host\IPC$ - proof the session drives the tree
+#   (5) LOGOFF (cleanup)
+#
+# Every step prints cmd/status; JSON summary at the end.
+#
+# Runner requirement: built after b5e7f84 (net.send BYTES + net.recv_bytes).
+#
+# META name: smb_anon
+# META desc: anonymous SMB2 session setup (SPNEGO+NTLM) + IPC$ tree connect
+# META platform: any
+# META pack: lat
+# META arg: host "SMB endpoint" required
+# META arg: port "TCP port" default=445
+
+#import num
+NP_HEX = "00000045" \
+       + "ff534d4272000000001853c8" \
+       + "00000000000000000000000" \
+       + "0fffffffe00000000" \
+       + "002200024e54204c4d20302e3132" \
+       + "0002534d4220322e3030320002534d4220322e3f3f3f00"
+
+# GSS SPNEGO negTokenInit + NTLM type1 anonymous (74 bytes):
+#   60 48 06062b0601050502 a0 3e 30 3c a0 0e 30 0c 060a<NTLM OID>
+#   a2 2a 04 28 <NTLMSSP\0 01 flags(0x88a05) zero buffers>
+# GSS wrapper identical to the native client's; NTLM type1 = native flags
+# (0xe2088a97 = UNICODE|REQ_TARGET|NTLM|ANONYMOUS|SIGN|128...) + the
+# 8-byte Windows version trailer (build 20348) a real client sends
+BLOB1_HEX = "604806062b0601050502a03e303ca00e300c060a2b06010401823702020a" \
+       + "a22a04284e544c4d5353500001000000978208e2" \
+       + "00000000000000000000000000000000" \
+       + "0a007c4f0000000f" \
+
+# negTokenResp wrapping the anonymous NTLM type3 (72 bytes): empty
+# lm/nt/domain/user/workstation/sessionkey buffers, same flags.
+BLOB3_HEX = "a1463044a24204404e544c4d5353500003000000" \
+       + "000000000000000000000000000000000000000000000000" \
+       + "000000000000000000000000000000000000000000000000" \
+       + "058a0800"
+
+# generic SMB2 header core: proto | ss=64 | cc=0 | status=0 | cmd(2) |
+# credResp=1 | flags=0 | next=0 - dynamic fields patched after copy
+# header core captures the native WNet client shape (DC01 pktmon live):
+# cc=1 (negotiate consumed the first msgid), credResp=0x21, flags=0x10,
+# reserved=0xfffe
+HDR_CORE_HEX = "fe534d42" + "4000" + "0100" + "00000000" \
+       + "0000" + "2100" + "10000000" + "00000000" \
+       + "0000000000000000" + "fffe0000" + "00000000" \
+       + "0000000000000000" \
+       + "00000000000000000000000000000000"
+
+# SESSION_SETUP body core (8 fixed fields before the blob):
+# ss=25 flags=0 secmode=0 caps=0 channel=0 - secbuf offset/len patched
+SS_CORE_HEX = "1900" + "00" + "02" + "01000000" + "00000000" \
+       + "5800" + "0000" + "0000000000000000"
+
+# TREE_CONNECT body core: ss=9 flags=0 reserved=0 offset=88 len patched
+TC_CORE_HEX = "0900" + "00" + "00" + "5800" + "0000"
+
+# LOGOFF body: ss=4 + 2 reserved
+LO_CORE_HEX = "0400" + "0000"
+
+SP_BUFSZ = 65536
+
+sa_buf = 0        # TX assembly buffer
+sa_rx = 0         # RX buffer
+sa_sock = 0
+sa_tree = 0
+sa_sess = 0
+sa_ok = 0
+
+def _sa_h(slice_s, a, b):
+    sb = enc.utf8_bytes(slice_s)
+    return enc.utf8_to_str(bytes.slice(sb, a, b - a))
+
+def _sa_hex2b(hs):
+    # 2 hex chars -> int (V1 has no bit ops)
+    v = 0
+    i = 0
+    while i < 2:
+        c = _sa_h(hs, i, i + 1)
+        d = -1
+        if c == "0":
+            d = 0
+        if c == "1":
+            d = 1
+        if c == "2":
+            d = 2
+        if c == "3":
+            d = 3
+        if c == "4":
+            d = 4
+        if c == "5":
+            d = 5
+        if c == "6":
+            d = 6
+        if c == "7":
+            d = 7
+        if c == "8":
+            d = 8
+        if c == "9":
+            d = 9
+        if c == "a":
+            d = 10
+        if c == "b":
+            d = 11
+        if c == "c":
+            d = 12
+        if c == "d":
+            d = 13
+        if c == "e":
+            d = 14
+        if c == "f":
+            d = 15
+        v = v * 16 + d
+        i = i + 1
+    return v
+
+def _sa_u16hex(v):
+    # u16 -> 4 hex chars, MOST significant nibble first
+    hi = v / 256
+    lo = v - 256 * hi
+    d1 = hi - 16 * (hi / 16)
+    d2 = (hi / 16) - 16 * ((hi / 16) / 16)
+    d3 = lo - 16 * (lo / 16)
+    d4 = (lo / 16) - 16 * ((lo / 16) / 16)
+    return num.dig(d2) + num.dig(d1) + num.dig(d4) + num.dig(d3)
+
+def _sa_send(sock, msg_bytes):
+    pl = bytes.len(msg_bytes)
+    if pl > 65535:
+        print("[smb_anon] message too big: " + str(pl))
+        return -1
+    # NBT prefix = type byte (00) + 24-bit big-endian length; pl <= 65535
+    # means the top length byte is always 00 -> total 4 bytes
+    # ONE segment: srvnet RST'd the handshake when the NBT prefix travelled
+    # alone (observed live on DC01/SRV01, pktmon); native clients send the
+    # framed message in a single write
+    pre = bytes.from_hex("00" + "00" + _sa_u16hex(pl))
+    if net.send(sock, pre + msg_bytes) < 0:
+        return -1
+    return pl
+
+def _sa_recv(sock):
+    # one NBT-framed SMB message into sa_rx; returns length (0 = closed/RST)
+    g = 0
+    while g < 1:
+        if net.poll(sock, 4000) != 1:
+            return 0
+        b = net.recv_bytes(sock, 4)
+        if bytes.len(b) == 4:
+            hh = bytes.to_hex(b)
+            ln = _sa_hex2b(_sa_h(hh, 2, 4)) * 65536 + _sa_hex2b(_sa_h(hh, 4, 6)) * 256 + _sa_hex2b(_sa_h(hh, 6, 8))
+            if ln <= 0:
+                return 0
+            if ln > SP_BUFSZ:
+                return 0
+            got = 0
+            while got < ln:
+                if net.poll(sock, 4000) != 1:
+                    return 0
+                chunk = net.recv_bytes(sock, ln - got)
+                c = bytes.len(chunk)
+                if c == 0:
+                    return 0
+                mem.write(sa_rx, got, chunk)
+                got = got + c
+            return ln
+        g = g + 1
+    return 0
+
+def _sa_assemble(msgid, cmd, tree, sess, body_hex, blob_bytes):
+    # header core + patched fields + body + blob -> BYTES (via sa_buf)
+    hd = bytes.from_hex(HDR_CORE_HEX)
+    mem.write(sa_buf, 0, hd)
+    mem.set_le(sa_buf, 12, 2, cmd)
+    mem.set_le(sa_buf, 24, 8, msgid)
+    mem.set_le(sa_buf, 36, 4, tree)
+    mem.set_le(sa_buf, 40, 8, sess)
+    off = 64
+    if len(body_hex) > 0:
+        bd = bytes.from_hex(body_hex)
+        mem.write(sa_buf, off, bd)
+        off = off + bytes.len(bd)
+    if bytes.len(blob_bytes) > 0:
+        mem.write(sa_buf, off, blob_bytes)
+        off = off + bytes.len(blob_bytes)
+    return mem.read(sa_buf, 0, off)
+
+def main():
+    config.set("POLY", "FFI", 1)
+    host = args.get(0)
+    port = 445
+    if args.count() >= 2:
+        port = args.get_int(1, 445)
+    sa_buf = mem.new(SP_BUFSZ)
+    sa_rx = mem.new(SP_BUFSZ)
+    print("[smb_anon] connecting to " + host + ":" + str(port))
+    sa_sock = net.connect(host, str(port))
+    if sa_sock == 0 - 1:
+        print("[smb_anon] connect failed")
+        return 1
+
+    # (1) negotiate, native replica
+    npb = bytes.from_hex(NP_HEX)
+    net.send(sa_sock, npb)
+    n1 = _sa_recv(sa_sock)
+    print("[smb_anon] negotiate: " + str(n1) + "B")
+    if n1 < 72:
+        print("[smb_anon] negotiate failed (short/RST)")
+        net.close(sa_sock)
+        return 1
+
+    # (2) session setup #1 with the anonymous type1 GSS blob
+    b1 = bytes.from_hex(BLOB1_HEX)
+    # patch secbuf length in the SS core copy
+    ss1 = SS_CORE_HEX
+    ss1 = _sa_h(ss1, 0, 28) + num.u16le_hex(bytes.len(b1)) + _sa_h(ss1, 32, len(ss1))
+    msg1 = _sa_assemble(2, 1, 0, 0, ss1, b1)
+    _sa_send(sa_sock, msg1)
+    print("[smb_anon] sent SESSION_SETUP#1 (" + str(bytes.len(msg1)) + "B, anon type1)")
+    n2 = _sa_recv(sa_sock)
+    if n2 < 72:
+        print("[smb_anon] no answer to setup#1 (" + str(n2) + "B) - RST?")
+        net.close(sa_sock)
+        return 1
+    st = mem.get_le(sa_rx, 8, 4)
+    sess = mem.get_le(sa_rx, 40, 8)
+    print("[smb_anon] setup#1: status=" + str(st) + " (3221225494 expected = MORE_PROCESSING REQUIRED);" \
+          + " sessid=" + str(sess))
+    # reply blob: body @64: ss=9, sessflags, off(2), len(2)
+    bof = mem.get_le(sa_rx, 64 + 4, 2)
+    bln = mem.get_le(sa_rx, 64 + 6, 2)
+    print("[smb_anon] reply blob: off=" + str(bof) + " len=" + str(bln))
+    if bln > 8:
+        hb = bytes.to_hex(mem.read(sa_rx, bof, bln))
+        hx_shown = 64
+        if len(hb) < 64:
+            hx_shown = len(hb)
+        print("[smb_anon] type2 hex[0:" + str(hx_shown) + "]: " + _sa_h(hb, 0, hx_shown))
+        # find the "NTLMSSP\0" marker (N T ... P 00) and print the 8-byte
+        # challenge, which always lives at marker+24 in a type2 message
+        found = -1
+        i = 0
+        while i < bln - 8:
+            if mem.get_le(sa_rx, bof + i, 1) == 0x4e:
+                if mem.get_le(sa_rx, bof + i + 1, 1) == 0x54:
+                    if mem.get_le(sa_rx, bof + i + 2, 1) == 0x4c:
+                        if mem.get_le(sa_rx, bof + i + 3, 1) == 0x4d:
+                            if mem.get_le(sa_rx, bof + i + 7, 1) == 0x00:
+                                found = i
+                                i = bln
+            i = i + 1
+        if found >= 0:
+            q = bof + found + 24
+            ch = bytes.to_hex(mem.read(sa_rx, q, 8))
+            print("[smb_anon] type2 challenge (8B): " + ch)
+        else:
+            print("[smb_anon] type2 marker not found in blob")
+
+    # (3) session setup #2 with the anonymous type3, echo the session id
+    b3 = bytes.from_hex(BLOB3_HEX)
+    ss2 = SS_CORE_HEX
+    ss2 = _sa_h(ss2, 0, 28) + num.u16le_hex(bytes.len(b3)) + _sa_h(ss2, 32, len(ss2))
+    msg2 = _sa_assemble(3, 1, 0, sess, ss2, b3)
+    _sa_send(sa_sock, msg2)
+    print("[smb_anon] sent SESSION_SETUP#2 (anon type3, sessid echoed)")
+    n3 = _sa_recv(sa_sock)
+    if n3 < 72:
+        print("[smb_anon] no answer to setup#2 (" + str(n3) + "B)")
+        net.close(sa_sock)
+        return 1
+    st2 = mem.get_le(sa_rx, 8, 4)
+    sess2 = mem.get_le(sa_rx, 40, 8)
+    print("[smb_anon] setup#2: status=" + str(st2) + " (0 = anonymous session UP);" \
+          + " sessid=" + str(sess2))
+    if st2 == 0:
+        sa_ok = 1
+        sa_sess = sess2
+
+    # (4) tree connect \\host\IPC$
+    path16 = enc.utf16lez("\\\\" + host + "\\IPC$")
+    tc = TC_CORE_HEX
+    tc = _sa_h(tc, 0, 12) + num.u16le_hex(bytes.len(path16))
+    msg3 = _sa_assemble(4, 3, 0, sess2, tc, path16)
+    _sa_send(sa_sock, msg3)
+    print("[smb_anon] sent TREE_CONNECT \\\\\\\\" + host + "\\IPC$ (dyn path)")
+    n4 = _sa_recv(sa_sock)
+    if n4 < 72:
+        print("[smb_anon] no answer to tree connect")
+        net.close(sa_sock)
+        return 1
+    st3 = mem.get_le(sa_rx, 8, 4)
+    tid = mem.get_le(sa_rx, 36, 4)
+    print("[smb_anon] tree connect: status=" + str(st3) + " treeid=" + str(tid))
+    if st3 == 0:
+        sa_tree = tid
+        sa_ok = 2
+
+    # (5) logoff
+    msg4 = _sa_assemble(5, 2, tid, sess2, LO_CORE_HEX, bytes.from_hex(""))
+    _sa_send(sa_sock, msg4)
+    net.close(sa_sock)
+    print("___JSON___{\"type\":\"smb_anon\",\"host\":\"" + host + "\",\"session_ok\":"
+          + str(1) + ",\"setup_status\":" + str(st2) + ",\"tree_status\":" + str(st3)
+          + ",\"treeid\":" + str(tid) + "}")
+    return 0
+
+main()

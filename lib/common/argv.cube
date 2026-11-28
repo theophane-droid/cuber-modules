@@ -1,0 +1,50 @@
+# argv - job argument parsing (namespace: argv).
+#
+# V1 has no dict, no split(), and ARGV_INT is index-based, so every module
+# re-implemented "key=value" scanning and decimal parsing by hand.
+#
+#   argv.get(prefix)        -> value of the first "prefix=value" job arg,
+#                              "" when absent (argv.get("port") on
+#                              "port=8000" gives "8000")
+#   argv.get_def(prefix, d) -> argv.get with a fallback for the absent case
+#   argv.int(prefix)        -> decimal value of "prefix=<n>", -1 when
+#                              absent or not a number
+#   argv.int_def(prefix, d)  -> argv.int with a fallback for the absent
+#                              case (non-numeric still gives -1)
+
+#import num
+
+
+def get(prefix):
+    # first "prefix=value" among the job args; "" when absent
+    ga_i = 0
+    while ga_i < args.count():
+        ga_a = args.get(ga_i)
+        if text.startswith(ga_a, prefix + "="):
+            return text.replace(ga_a, prefix + "=", "")
+        ga_i = ga_i + 1
+    return ""
+
+
+def get_def(prefix, default):
+    # argv.get with a fallback value for the absent case
+    ad_v = get(prefix)
+    if ad_v == "":
+        return default
+    return ad_v
+
+
+def int(prefix):
+    # decimal parse of "prefix=<n>"; -1 when absent or non-numeric
+    ai_s = get(prefix)
+    if ai_s == "":
+        return 0 - 1
+    return num.dec(ai_s)
+
+
+def int_def(prefix, default):
+    # argv.int with a fallback for the absent case
+    id_v = int(prefix)
+    if id_v == 0 - 1:
+        return default
+    return id_v

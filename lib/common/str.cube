@@ -1,0 +1,11 @@
+# str - string helpers (namespace: str).
+#
+# CUBE V1 has no str slicing (only bytes slicing), so every module used to
+# carry its own byte-detour copy. Factored once here.
+#
+#   str.slice(s, a, b) -> substring from byte a (inclusive) to b (exclusive)
+#                          - a/b are BYTE offsets into the utf8 encoding.
+
+def slice(s, a, b):
+    b8 = enc.utf8_bytes(s)
+    return enc.utf8_to_str(bytes.slice(b8, a, b - a))

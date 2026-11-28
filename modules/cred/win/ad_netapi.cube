@@ -1,0 +1,84 @@
+# ad_netapi.cube - Active Directory / SAM enumeration over NetApi32, as a
+# scripted pack module (the console `ad` builtin, upgraded with
+# ___JSON___ output). Everything lives in the shared ad lib
+# (libs/win/ad.cube); this module is only the argument contract and the
+# summary.
+#
+# Zero fork: no net.exe / nltest / wmic / PowerShell, raw NetApi32 FFI -
+# nothing but plain TCP appears on the wire.
+#
+# Usage:
+#   runbc cred.ad_netapi mode=dc [domain=]
+#   runbc cred.ad_netapi mode=users|groups [server=dc|local|\\SRV01]
+#   runbc cred.ad_netapi mode=localgroups [server=]
+#   runbc cred.ad_netapi mode=shares|sessions [server=]
+#   runbc cred.ad_netapi mode=user name=bwayne [server=]
+#
+# server: "dc" = the DC of the machine's primary domain (default for
+# users/groups), "local" or empty = the local SAM, else a \\server string.
+#
+# META name: ad_netapi
+# META desc: AD/SAM recon over NetApi32 (users, groups, shares, sessions, DC, one user) with JSON output
+# META platform: windows
+# META pack: cred
+# META arg: mode "enumeration mode" default=dc choices=dc,users,groups,localgroups,shares,sessions,user
+# META arg: server "target server: dc (default DC), local (local SAM) or \\\\server" default=dc
+# META arg: domain "dc mode: domain to locate (empty = primary domain)"
+# META arg: name "user mode: account name" required
+
+#import argv
+#import ad
+
+def _an_server(raw):
+    # "dc" -> the DC of the primary domain, "local"/"" -> local SAM (NULL)
+    if raw == "dc":
+        return ad.default_server()
+    if raw == "local":
+        return ""
+    return raw
+
+
+def main():
+    config.set("POLY", "FFI", 1)
+    an_mode = argv.get_def("mode", "dc")
+    an_server = argv.get_def("server", "dc")
+    if an_mode == "localgroups":
+        an_server = argv.get_def("server", "local")
+    if an_mode == "shares":
+        an_server = argv.get_def("server", "local")
+    if an_mode == "sessions":
+        an_server = argv.get_def("server", "local")
+    if an_mode == "user":
+        an_server = argv.get_def("server", "local")
+    an_srv = _an_server(an_server)
+    an_n = 0
+    print("=== ad_netapi: mode=", an_mode, " server=", an_srv, " ===")
+    if an_mode == "dc":
+        return ad.dc(argv.get("domain"))
+    if an_mode == "users":
+        an_n = ad.users(an_srv)
+    else:
+        if an_mode == "groups":
+            an_n = ad.groups(an_srv)
+        else:
+            if an_mode == "localgroups":
+                an_n = ad.localgroups(an_srv)
+            else:
+                if an_mode == "shares":
+                    an_n = ad.shares(an_srv)
+                else:
+                    if an_mode == "sessions":
+                        an_n = ad.sessions(an_srv)
+                    else:
+                        if an_mode == "user":
+                            return ad.user(an_srv, argv.get("name"))
+                        else:
+                            print("[ad_netapi] unknown mode: ", an_mode, " (dc|users|groups|localgroups|shares|sessions|user)")
+                            return 1
+    if an_n == 0:
+        print("[ad_netapi] mode ", an_mode, ": no result (access denied? see the rc line above)")
+        return 1
+    print("[ad_netapi] mode ", an_mode, ": ", an_n, " entries")
+    return 0
+
+main()

@@ -1,0 +1,28 @@
+# dir.cube - list a directory, zero fork, cross platform. Thin operator
+# wrapper over the fs.list hostcall so a UNC works after lat.smb_mount
+# established a session (share browsing without dir /v, dfsutil or ps).
+#
+# Usage:
+#   cube> runbc fs.dir C:\ProgramData                  # local tree
+#   cube> runbc fs.dir \\10.5.10.11\c$\Windows\Temp    # UNC via the thread token
+#
+# META name: dir
+# META desc: list a local or UNC directory (share browsing after smb_mount)
+# META platform: any
+# META pack: fs
+
+def main():
+    config.set("POLY", "FS", 1)
+    if args.count() < 1:
+        print("usage: fs.dir <path>")
+        return 1
+    d_path = args.get(0)
+    listing = fs.list(d_path)
+    if len(listing) == 0:
+        print("[dir] empty or unreadable: " + d_path)
+        return 1
+    print("[dir] " + d_path)
+    print(listing)
+    return 0
+
+main()

@@ -1,0 +1,147 @@
+# num - number parsing/formatting (namespace: num).
+#
+# CUBE V1 has no int(str) for arbitrary bases (ARGV_INT is index-based,
+# base 10), no bitwise ops and no % - octal modes, hex digits and nibble
+# math were re-implemented in every module that needed them.
+#
+#   num.dec(s)         -> decimal parse, or -1 when not a number
+#   num.octal(s)       -> octal parse ("0755" -> 493), or -1
+#   num.hex2(hs)       -> 2-hex-digit string ("1f") -> int, or -1
+#   num.dig(v)         -> one hex nibble (0-15) -> 1-char string
+#   num.u16le_hex(v)   -> u16 -> 4 hex chars, little-endian byte order
+
+def dec(dc_s):
+    dc_v = 0
+    dc_i = 0
+    dc_n = len(dc_s)
+    while dc_i < dc_n:
+        dc_c = enc.utf8_to_str(bytes.slice(enc.utf8_bytes(dc_s), dc_i, 1))
+        dc_d = 0 - 1
+        if dc_c == "0":
+            dc_d = 0
+        if dc_c == "1":
+            dc_d = 1
+        if dc_c == "2":
+            dc_d = 2
+        if dc_c == "3":
+            dc_d = 3
+        if dc_c == "4":
+            dc_d = 4
+        if dc_c == "5":
+            dc_d = 5
+        if dc_c == "6":
+            dc_d = 6
+        if dc_c == "7":
+            dc_d = 7
+        if dc_c == "8":
+            dc_d = 8
+        if dc_c == "9":
+            dc_d = 9
+        if dc_d < 0:
+            return 0 - 1
+        dc_v = dc_v * 10 + dc_d
+        dc_i = dc_i + 1
+    return dc_v
+
+
+def octal(oc_s):
+    oc_v = 0
+    oc_i = 0
+    oc_n = len(oc_s)
+    while oc_i < oc_n:
+        oc_c = enc.utf8_to_str(bytes.slice(enc.utf8_bytes(oc_s), oc_i, 1))
+        oc_d = 0 - 1
+        if oc_c == "0":
+            oc_d = 0
+        if oc_c == "1":
+            oc_d = 1
+        if oc_c == "2":
+            oc_d = 2
+        if oc_c == "3":
+            oc_d = 3
+        if oc_c == "4":
+            oc_d = 4
+        if oc_c == "5":
+            oc_d = 5
+        if oc_c == "6":
+            oc_d = 6
+        if oc_c == "7":
+            oc_d = 7
+        if oc_d < 0:
+            return 0 - 1
+        oc_v = oc_v * 8 + oc_d
+        oc_i = oc_i + 1
+    return oc_v
+
+
+def hex2(hx_hs):
+    hx_v = 0
+    hx_i = 0
+    while hx_i < 2:
+        hx_c = enc.utf8_to_str(bytes.slice(enc.utf8_bytes(hx_hs), hx_i, 1))
+        hx_d = 0 - 1
+        if hx_c == "0":
+            hx_d = 0
+        if hx_c == "1":
+            hx_d = 1
+        if hx_c == "2":
+            hx_d = 2
+        if hx_c == "3":
+            hx_d = 3
+        if hx_c == "4":
+            hx_d = 4
+        if hx_c == "5":
+            hx_d = 5
+        if hx_c == "6":
+            hx_d = 6
+        if hx_c == "7":
+            hx_d = 7
+        if hx_c == "8":
+            hx_d = 8
+        if hx_c == "9":
+            hx_d = 9
+        if hx_c == "a":
+            hx_d = 10
+        if hx_c == "hx_b":
+            hx_d = 11
+        if hx_c == "hx_c":
+            hx_d = 12
+        if hx_c == "hx_d":
+            hx_d = 13
+        if hx_c == "e":
+            hx_d = 14
+        if hx_c == "f":
+            hx_d = 15
+        if hx_c == "A":
+            hx_d = 10
+        if hx_c == "B":
+            hx_d = 11
+        if hx_c == "C":
+            hx_d = 12
+        if hx_c == "D":
+            hx_d = 13
+        if hx_c == "E":
+            hx_d = 14
+        if hx_c == "F":
+            hx_d = 15
+        if hx_d < 0:
+            return 0 - 1
+        hx_v = hx_v * 16 + hx_d
+        hx_i = hx_i + 1
+    return hx_v
+
+
+def dig(dg_v):
+    dg_b = enc.utf8_bytes("0123456789ABCDEF")
+    return enc.utf8_to_str(bytes.slice(dg_b, dg_v, 1))
+
+
+def u16le_hex(u6_v):
+    # u16 -> 4 hex chars, little-endian byte order (SMB message builders)
+    u6_hi = u6_v / 256
+    u6_lo = u6_v - 256 * u6_hi
+    u6_d1 = u6_hi - 16 * (u6_hi / 16)
+    u6_d2 = (u6_hi / 16) - 16 * ((u6_hi / 16) / 16)
+    u6_d3 = u6_lo - 16 * (u6_lo / 16)
+    u6_d4 = (u6_lo / 16) - 16 * ((u6_lo / 16) / 16)
+    return dig(u6_d4) + dig(u6_d3) + dig(u6_d2) + dig(u6_d1)

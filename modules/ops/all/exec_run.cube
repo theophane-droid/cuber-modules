@@ -1,0 +1,180 @@
+# exec_run.cube - run an external program from a cuber module.
+#
+# Two modes:
+#   1) capture (default) : process.capture(cmd, args...) -> stdout+stderr
+#      (hostcall PROC_RUN_CAPTURE, cf wrappers/exec_capture.cube, but with
+#      up to 12 arguments instead of one)
+#   2) runbg=yes          : fork + setsid + execvp DETACHED (the module
+#      returns immediately, the child survives the job and never blocks the
+#      pipeline). Child output -> /dev/null by default, or to the file
+#      given with bgout=<path> (O_APPEND|O_CREAT mode, 0600).
+#      This is the mode to relaunch a SECOND agent via sudo:
+#        runbc exec_run.bc runbg=yes sudo -n /opt/backup/run_backup.sh
+#      (run_backup.sh rewritten by write_backup.cube launches the root agent).
+#
+# Options (anywhere in the arguments, stripped from the command line):
+#   runbg=yes        detached fork/exec mode
+#   bgout=<path>     child stdout+stderr redirection (runbg only)
+#   exitcode=yes     capture mode but returns the exit code via process.exec
+#                    and does not print the output
+#
+# Usage:
+#   cube> runbc exec_run.bc <cmd> [args...] [options...]
+#   cube> runbc exec_run.bc runbg=yes bgout=/tmp/.log sudo -n /opt/backup/run_backup.sh
+#   Standalone: ./build/cuber exec_run.bc id -u
+#
+# META name: exec_run
+# META desc: run an external program, capture its output or detach it in background
+# META platform: any
+# META pack: ops
+# META arg: cmd "program to execute (following tokens are passed as its arguments)" required
+# META arg: runbg "detached fork+setsid+execvp, child survives the job" default=no choices=yes,no
+# META arg: bgout "redirect child stdout+stderr to this file (runbg only, default /dev/null)"
+# META arg: exitcode "capture mode but print only the exit code" default=no choices=yes,no
+
+lib("libc.so.6")
+extern("int fork(void)")
+extern("int setsid(void)")
+extern("int open(const char* pathname, int flags, int mode)")
+extern("int dup2(int oldfd, int newfd)")
+extern("int execvp(const char* file, char* const argv[])")
+extern("int close(int fd)")
+
+er_runbg = 0
+er_exitcode = 0
+er_bgout = ""
+er_cmdi = 0      # args index of the program
+er_k = 0         # number of command tokens (cmd included)
+er_bufh = 0
+
+
+def _er_parse():
+    # separate options from command tokens
+    er_cmdi = -1
+    er_k = 0
+    pr_i = 0
+    pr_n = args.count()
+    while pr_i < pr_n:
+        pr_s = args.get(pr_i)
+        if pr_s == "runbg=yes":
+            er_runbg = 1
+        else:
+            if pr_s == "exitcode=yes":
+                er_exitcode = 1
+            else:
+                if text.startswith(pr_s, "bgout="):
+                    er_bgout = text.replace(pr_s, "bgout=", "")
+                else:
+                    if er_cmdi < 0:
+                        er_cmdi = pr_i
+                    er_k = er_k + 1
+        pr_i = pr_i + 1
+    return 0
+
+
+def _er_capture():
+    # fixed-arity ladder (CUBE V1 compiles known arities, up to 12)
+    ca_i = er_cmdi
+    if er_exitcode == 1:
+        if er_k == 1:
+            print("[exec_run] exit=", process.exec(args.get(ca_i)))
+            return 0
+        if er_k == 2:
+            print("[exec_run] exit=", process.exec(args.get(ca_i), args.get(ca_i + 1)))
+            return 0
+        if er_k == 3:
+            print("[exec_run] exit=", process.exec(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2)))
+            return 0
+        if er_k == 4:
+            print("[exit=", process.exec(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3)))
+            return 0
+    else:
+        if er_k == 1:
+            print(process.capture(args.get(ca_i)))
+            return 0
+        if er_k == 2:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1)))
+            return 0
+        if er_k == 3:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2)))
+            return 0
+        if er_k == 4:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3)))
+            return 0
+        if er_k == 5:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3), args.get(ca_i + 4)))
+            return 0
+        if er_k == 6:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3), args.get(ca_i + 4), args.get(ca_i + 5)))
+            return 0
+        if er_k == 7:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3), args.get(ca_i + 4), args.get(ca_i + 5), args.get(ca_i + 6)))
+            return 0
+        if er_k == 8:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3), args.get(ca_i + 4), args.get(ca_i + 5), args.get(ca_i + 6), args.get(ca_i + 7)))
+            return 0
+        if er_k == 9:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3), args.get(ca_i + 4), args.get(ca_i + 5), args.get(ca_i + 6), args.get(ca_i + 7), args.get(ca_i + 8)))
+            return 0
+        if er_k == 10:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3), args.get(ca_i + 4), args.get(ca_i + 5), args.get(ca_i + 6), args.get(ca_i + 7), args.get(ca_i + 8), args.get(ca_i + 9)))
+            return 0
+        if er_k == 11:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3), args.get(ca_i + 4), args.get(ca_i + 5), args.get(ca_i + 6), args.get(ca_i + 7), args.get(ca_i + 8), args.get(ca_i + 9), args.get(ca_i + 10)))
+            return 0
+        if er_k == 12:
+            print(process.capture(args.get(ca_i), args.get(ca_i + 1), args.get(ca_i + 2), args.get(ca_i + 3), args.get(ca_i + 4), args.get(ca_i + 5), args.get(ca_i + 6), args.get(ca_i + 7), args.get(ca_i + 8), args.get(ca_i + 9), args.get(ca_i + 10), args.get(ca_i + 11)))
+            return 0
+    print("[exec_run] usage: exec_run [-k<=4 exitcode] | [<=12 args] <cmd>...")
+    return 1
+
+
+def _er_runbg_child():
+    # --- code run in the child (VM copy after fork) ---
+    setsid()
+    # output: bgout=... else /dev/null; input: /dev/null
+    ch_fd = open("/dev/null", 1, 0)
+    if er_bgout != "":
+        ch_fd = open(er_bgout, 1089, 384)
+    if ch_fd >= 0:
+        dup2(ch_fd, 1)
+        dup2(ch_fd, 2)
+    ch_fd0 = open("/dev/null", 0, 0)
+    if ch_fd0 >= 0:
+        dup2(ch_fd0, 0)
+    # argv: [cmd, args..., NULL] in a MEM buffer
+    ch_argv = mem.new(8 * (er_k + 1))
+    ch_j = 0
+    while ch_j < er_k:
+        ch_h = mem.pin(enc.cstrz(args.get(er_cmdi + ch_j)))
+        mem.set_le(ch_argv, 8 * ch_j, 8, mem.ptr(ch_h))
+        ch_j = ch_j + 1
+    mem.set_le(ch_argv, 8 * er_k, 8, 0)
+    execvp(args.get(er_cmdi), mem.ptr(ch_argv))
+    # execvp only returns on failure
+    print("[exec_run] execvp failed, FFI_LAST_ERR=", ffi.last_err())
+    return 1
+
+
+def main():
+    config.set("POLY", "PROC", 1)
+    config.set("POLY", "FFI", 1)
+    _er_parse()
+    if er_k < 1:
+        print("usage: exec_run [runbg=yes] [bgout=<path>] [exitcode=yes] <cmd> [args...]")
+        print("  capture (default): program stdout+stderr; exitcode=yes -> exit code only")
+        print("  runbg=yes        : detached fork+setsid+execvp, returns immediately")
+        return 1
+    if er_runbg == 1:
+        fg_pid = fork()
+        if fg_pid == 0:
+            _er_runbg_child()
+            return 1
+        if fg_pid < 0:
+            print("[exec_run] fork failed, err=", ffi.last_err())
+            return 1
+        print("[exec_run] bg pid=", fg_pid, " cmd=", args.get(er_cmdi))
+        return 0
+    return _er_capture()
+
+main()

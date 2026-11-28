@@ -1,0 +1,183 @@
+# netstat.cube - connection table, zero fork: TCP + UDP endpoints with the
+# owning PID via GetExtendedTcpTableW/GetExtendedUdpTableW (iphlpapi). The
+# red-team reads of this output:
+#   - established flows            -> pivot map (who talks to whom)
+#   - LISTEN + pid                 -> services reachable from outside
+#   - ESTAB from/to the management  -> operator visibility (beacon hygiene)
+# PIDs can be resolved against ops.ps (CreateToolhelp32 snapshot).
+#
+# Usage:
+#   cube> runbc opsec.netstat                # TCP + UDP tables
+#   cube> runbc opsec.netstat estab          # TCP rows in ESTABLISHED only
+#   cube> runbc opsec.netstat listen         # TCP rows in LISTEN only
+#
+# META name: netstat
+# META desc: TCP/UDP endpoint table with owning pids (who talks to whom)
+# META platform: windows
+# META pack: opsec
+
+lib("iphlpapi.dll")
+extern("unsigned long GetExtendedTcpTable(void* table, unsigned long* size, int order, int af, int tableClass, unsigned long ownerModule)")
+extern("unsigned long GetExtendedUdpTable(void* table, unsigned long* size, int order, int af, int tableClass, unsigned long ownerModule)")
+
+# AF_INET = 2, TCP_TABLE_OWNER_PID_ALL = 5, UDP_TABLE_OWNER_PID = 1
+AF_INET = 2
+TCP_CLASS = 5
+UDP_CLASS = 1
+
+ns_buf = 0      # table buffer
+ns_len = 0     # ne seta length slot
+ns_tcp = 0
+ns_udp = 0
+
+
+def _ns_ip4(v):
+    # u32 network order -> dotted string (no bit ops in V1)
+    o0 = v - 256 * (v / 256)
+    r = v / 256
+    o1 = r - 256 * (r / 256)
+    r = r / 256
+    o2 = r - 256 * (r / 256)
+    o3 = r / 256
+    return str(o0) + "." + str(o1) + "." + str(o2) + "." + str(o3)
+
+
+def _ns_port(v):
+    # u32 with network-order port in the LOW 16 bits
+    b0 = v - 256 * (v / 256)
+    r = v / 256
+    b1 = r - 256 * (r / 256)
+    return str(b1 * 256 + b0)
+
+
+def _ns_state_txt(s):
+    if s == 2:
+        return "LISTEN"
+    if s == 3:
+        return "SYN_SENT"
+    if s == 4:
+        return "SYN_RCVD"
+    if s == 5:
+        return "ESTABLISHED"
+    if s == 6:
+        return "FIN_WAIT1"
+    if s == 7:
+        return "FIN_WAIT2"
+    if s == 8:
+        return "CLOSE_WAIT"
+    if s == 9:
+        return "CLOSING"
+    if s == 10:
+        return "LAST_ACK"
+    if s == 11:
+        return "TIME_WAIT"
+    if s == 12:
+        return "DELETE_TCB"
+    return str(s)
+
+
+def _ns_dump_tcp(filter_mode):
+    mem.set_le(ns_len, 0, 4, 0)
+    GetExtendedTcpTable(0, mem.ptr(ns_len), 0, AF_INET, TCP_CLASS, 0)
+    need = mem.get_le(ns_len, 0, 4)
+    if need <= 0:
+        print("[netstat] tcp table: size query failed (" + str(need) + ")")
+        return 0
+    if need > 1024 * 1024:
+        print("[netstat] tcp table: too big (" + str(need) + ")")
+        return 0
+    rc = GetExtendedTcpTable(mem.ptr(ns_buf), mem.ptr(ns_len), 0, AF_INET, TCP_CLASS, 0)
+    if rc != 0:
+        print("[netstat] tcp table: GetExtendedTcpTable rc=" + str(rc) + " GetLastError=" + str(ffi.last_err()))
+        return 0
+    n = mem.get_le(ns_buf, 0, 4)
+    i = 0
+    shown = 0
+    while i < n:
+        base = 4 + i * 24
+        st = mem.get_le(ns_buf, base, 4)
+        show = 1
+        if filter_mode == "estab":
+            show = 0
+            if st == 5:
+                show = 1
+        if filter_mode == "listen":
+            show = 0
+            if st == 2:
+                show = 1
+        if show == 1:
+            lip = _ns_ip4(mem.get_le(ns_buf, base + 4, 4))
+            lpt = _ns_port(mem.get_le(ns_buf, base + 8, 4))
+            rip = _ns_ip4(mem.get_le(ns_buf, base + 12, 4))
+            rpt = _ns_port(mem.get_le(ns_buf, base + 16, 4))
+            pid = mem.get_le(ns_buf, base + 20, 4)
+            print("[netstat] tcp " + _ns_state_txt(st) + "  " + lip + ":" + lpt
+                  + " -> " + rip + ":" + rpt + "  pid=" + str(pid))
+            shown = shown + 1
+        i = i + 1
+    ns_tcp = shown
+    print("[netstat] tcp rows: " + str(n) + " (shown: " + str(shown) + ")")
+    return n
+
+
+def _ns_dump_udp():
+    mem.set_le(ns_len, 0, 4, 0)
+    GetExtendedUdpTable(0, mem.ptr(ns_len), 0, AF_INET, UDP_CLASS, 0)
+    need = mem.get_le(ns_len, 0, 4)
+    if need <= 0:
+        print("[netstat] udp table: size query failed (" + str(need) + ")")
+        return 0
+    if need > 1024 * 1024:
+        print("[netstat] udp table: too big (" + str(need) + ")")
+        return 0
+    rc = GetExtendedUdpTable(mem.ptr(ns_buf), mem.ptr(ns_len), 0, AF_INET, UDP_CLASS, 0)
+    if rc != 0:
+        print("[netstat] udp table: GetExtendedUdpTable rc=" + str(rc) + " GetLastError=" + str(ffi.last_err()))
+        return 0
+    n = mem.get_le(ns_buf, 0, 4)
+    i = 0
+    while i < n:
+        base = 4 + i * 12
+        lip = _ns_ip4(mem.get_le(ns_buf, base, 4))
+        lpt = _ns_port(mem.get_le(ns_buf, base + 8, 4))
+        pid = mem.get_le(ns_buf, base + 12, 4)
+        print("[netstat] udp          " + lip + ":" + lpt + "  pid=" + str(pid))
+        i = i + 1
+    ns_udp = n
+    print("[netstat] udp rows: " + str(n))
+    return n
+
+
+def main():
+    config.set("POLY", "FFI", 1)
+    ns_buf = mem.new(1024 * 1024 + 256)
+    ns_len = mem.new(8)
+    mode = "all"
+    bad = 0
+    if args.count() >= 1:
+        mode = args.get(0)
+        bad = 0
+        if mode != "estab":
+            if mode != "listen":
+                if mode != "all":
+                    if mode != "tcp":
+                        if mode != "udp":
+                            bad = 1
+    if bad == 1:
+        print("usage: opsec.netstat [all|estab|listen|tcp|udp]")
+        return 1
+    if mode != "udp":
+        _ns_dump_tcp(mode)
+    show_udp = 1
+    if mode == "tcp":
+        show_udp = 0
+    if mode == "estab":
+        show_udp = 0
+    if mode == "listen":
+        show_udp = 0
+    if show_udp == 1:
+        _ns_dump_udp()
+    print("___JSON___{\"type\":\"netstat\",\"tcp\":\"" + str(ns_tcp) + "\",\"udp\":\"" + str(ns_udp) + "\"}")
+    return 0
+
+main()
